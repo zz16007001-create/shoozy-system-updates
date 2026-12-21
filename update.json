@@ -1,32 +1,29 @@
 {
- "version": "6.3.0",
+ "version": "6.3.1",
  "changes": [
-  "زر تحديث البرنامج من المزيد والإعدادات، بفحص وعرض الإصدار والتعديلات والحجم قبل أي تحديث",
-  "مراجعة بالمصغرات لكل الصور، والأصلية بعد الاعتماد وأمر الرفع لنفس الصور المعتمدة فقط",
-  "اختيار المزود الأساسي والاحتياطي بين جيميني وأوبن راوتر وزد إيه آي وميسترال، مع اختبار ومقارنة على صورك",
-  "خيار طبقات: نص غامض لوحده وصور لوحدها، والاختلاف يعلّم لمراجعتك",
-  "إصلاح الصورة مش ظاهرة والنوع الافتراضي الغلط"
+  "إصلاح نماذج الذكاء الافتراضية: أوبن راوتر نموذج صور مجاني متاح الآن، وزد إيه آي النسخة المجانية، وجيميني الخفيف زي ما هو",
+  "الافتراضيات القديمة المحفوظة تتحدث تلقائيًا، وأي نموذج كتبته بنفسك وأي مفتاح ما بيتلمسش"
  ],
  "files": [
   {
    "path": "CHANGES-AR.md",
-   "size": 28512,
-   "sha256": "a2b9f6f97141da34a1963997d6dd0ddca696660502b15b0f201c44b009b50ec8"
+   "size": 29069,
+   "sha256": "b2b76b0f21de2541c69955fa570d5096d4c59d8476db943af14d93004cca29b1"
   },
   {
    "path": "README.md",
    "size": 10918,
-   "sha256": "13e253b9b45e1d071672ff9fa780ab87502ce30a0da7096bf7bef9c33bc9a90a"
+   "sha256": "e8e209cc6a5c4ea7ea5c2674629a7141fcac2d47d0516009f72e1397003c2770"
   },
   {
    "path": "TRIAL-AR.md",
    "size": 4610,
-   "sha256": "5080dad7b82947e7ee7415b79c6de5db40a1441a8e7edc95d5c98b4307843e44"
+   "sha256": "e5cf67206f96d1700e717abc8829668afc20b9fb0942587c102eb4ac12f3faa5"
   },
   {
    "path": "VERSION",
    "size": 6,
-   "sha256": "e33e70efdb9c35eb184b87ee7abc05ac16a925c9c36e84408999dea33a741fa8"
+   "sha256": "7cdda63521056eb3356e4e847a611d1e4df4afef8547ac846b98cd91fc8dec47"
   },
   {
    "path": "app/__init__.py",
@@ -35,8 +32,8 @@
   },
   {
    "path": "app/ai_upload.py",
-   "size": 152504,
-   "sha256": "ed1d1d24ebbf3e1802a33bcec47dadb9d211eb2dd148c2317f4809e40c2835b0"
+   "size": 152797,
+   "sha256": "44d3d8a780132ce4f1163031cba6e415c2f102c86b44d6b47f06010e96f4d6a0"
   },
   {
    "path": "app/caption_profiles/channels.json",
@@ -66,7 +63,7 @@
   {
    "path": "app/reliability.py",
    "size": 16933,
-   "sha256": "82e2ef70367e9ac12ded7ca726301b8be65baaf2a212acfd59271bfee43a293b"
+   "sha256": "b3904141ba6e39b8d2a3ce7e9caafbdd0d00fb3bcc322cbc27b1ac5ae25f6c00"
   },
   {
    "path": "app/scheduler.py",
@@ -111,7 +108,7 @@
   {
    "path": "termux/install.sh",
    "size": 1836,
-   "sha256": "9df9779b32b08a564ab985b5fdfc5ee7e8b6eb854924fd634a0bf02430191369"
+   "sha256": "4f2c14c646aee4a0ac6d7d99dd49c74bba102b842743522e76eebd23552605ae"
   },
   {
    "path": "termux/job.sh",
@@ -126,8 +123,8 @@
   {
    "path": "ابدأ-من-هنا.md",
    "size": 1206,
-   "sha256": "ce50d3f0c3538a947b0cec67db4bbefbb68bb81c2fb950154ef940b1a3c6a9ee"
+   "sha256": "d8a0caf1ed855a8e295cf452333308ad9fa875fbe438f6e37800e09892be8212"
   }
  ],
- "total_size": 749244
+ "total_size": 750094
 }

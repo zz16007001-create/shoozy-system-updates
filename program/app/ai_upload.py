@@ -100,11 +100,15 @@ PROVIDER_INFO = {
                    "model_field": "mistral_model"},
 }
 MODEL_DEFAULTS = {"gemini_model": "gemini-3.5-flash-lite",
-                  "openrouter_model": "qwen/qwen2.5-vl-72b-instruct:free",
-                  "zai_model": "glm-4.6v",
+                  "openrouter_model": "nvidia/nemotron-3.5-super-vl:free",
+                  "zai_model": "glm-4.6v-flash",
                   "mistral_model": "mistral-small-latest"}
-LEGACY_GEMINI_MODELS = {"gemini_model": "gemini-2.5-flash-lite",
-                        "openrouter_model": "google/gemini-2.5-flash-lite"}
+# Saved values equal to a previous shipped default are migrated to the
+# current default; a model the user typed himself is never touched.
+LEGACY_MODEL_DEFAULTS = {"gemini_model": {"gemini-2.5-flash-lite"},
+                         "openrouter_model": {"google/gemini-2.5-flash-lite",
+                                              "qwen/qwen2.5-vl-72b-instruct:free"},
+                         "zai_model": {"glm-4.6v"}}
 ENV_MAP = {"gemini_key": "GEMINI_API_KEY", "openrouter_key": "OPENROUTER_API_KEY",
            "zai_key": "ZAI_API_KEY", "mistral_key": "MISTRAL_API_KEY",
            "site_admin_email": "SHOOZY_ADMIN_EMAIL",
@@ -122,8 +126,8 @@ def load_secrets(db_path):
         data = {}
     out = dict(MODEL_DEFAULTS); out.update({k: "" for k in CHOICE_FIELDS}); out["ai_mode"] = "single"
     out.update({k: v for k, v in data.items() if v})
-    for field, legacy in LEGACY_GEMINI_MODELS.items():
-        if out.get(field) == legacy:
+    for field, legacy in LEGACY_MODEL_DEFAULTS.items():
+        if out.get(field) in legacy:
             out[field] = MODEL_DEFAULTS[field]
     for field, env in ENV_MAP.items():
         if os.environ.get(env): out[field] = os.environ[env]
@@ -137,8 +141,8 @@ def save_secrets(db_path, values):
         if p.exists(): cur = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         cur = {}
-    for field, legacy in LEGACY_GEMINI_MODELS.items():
-        if cur.get(field) == legacy:
+    for field, legacy in LEGACY_MODEL_DEFAULTS.items():
+        if cur.get(field) in legacy:
             cur[field] = MODEL_DEFAULTS[field]
     for k, v in (values or {}).items():
         if k in CHOICE_FIELDS:
@@ -155,7 +159,7 @@ def save_secrets(db_path, values):
                 cur.pop(k, None)
             elif v is not None and str(v).strip() != "":
                 value = str(v).strip()
-                if LEGACY_GEMINI_MODELS.get(k) == value:
+                if value in LEGACY_MODEL_DEFAULTS.get(k, ()):
                     value = MODEL_DEFAULTS[k]
                 cur[k] = value
     tmp = p.with_suffix(".tmp")
