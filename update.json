@@ -1,0 +1,133 @@
+{
+ "version": "6.3.0",
+ "changes": [
+  "زر تحديث البرنامج من المزيد والإعدادات، بفحص وعرض الإصدار والتعديلات والحجم قبل أي تحديث",
+  "مراجعة بالمصغرات لكل الصور، والأصلية بعد الاعتماد وأمر الرفع لنفس الصور المعتمدة فقط",
+  "اختيار المزود الأساسي والاحتياطي بين جيميني وأوبن راوتر وزد إيه آي وميسترال، مع اختبار ومقارنة على صورك",
+  "خيار طبقات: نص غامض لوحده وصور لوحدها، والاختلاف يعلّم لمراجعتك",
+  "إصلاح الصورة مش ظاهرة والنوع الافتراضي الغلط"
+ ],
+ "files": [
+  {
+   "path": "CHANGES-AR.md",
+   "size": 28512,
+   "sha256": "a2b9f6f97141da34a1963997d6dd0ddca696660502b15b0f201c44b009b50ec8"
+  },
+  {
+   "path": "README.md",
+   "size": 10918,
+   "sha256": "13e253b9b45e1d071672ff9fa780ab87502ce30a0da7096bf7bef9c33bc9a90a"
+  },
+  {
+   "path": "TRIAL-AR.md",
+   "size": 4610,
+   "sha256": "5080dad7b82947e7ee7415b79c6de5db40a1441a8e7edc95d5c98b4307843e44"
+  },
+  {
+   "path": "VERSION",
+   "size": 6,
+   "sha256": "e33e70efdb9c35eb184b87ee7abc05ac16a925c9c36e84408999dea33a741fa8"
+  },
+  {
+   "path": "app/__init__.py",
+   "size": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "app/ai_upload.py",
+   "size": 152504,
+   "sha256": "ed1d1d24ebbf3e1802a33bcec47dadb9d211eb2dd148c2317f4809e40c2835b0"
+  },
+  {
+   "path": "app/caption_profiles/channels.json",
+   "size": 197705,
+   "sha256": "94dead20ed4057a3be530fa562982f9f52654f5ef10c974216bd23258392bf11"
+  },
+  {
+   "path": "app/caption_profiles/families.json",
+   "size": 3375,
+   "sha256": "0768e04443a22e1d76b77e5ab2cbbbf98f13419b95401bf963e328a96552cf8f"
+  },
+  {
+   "path": "app/caption_profiles/general_rules.json",
+   "size": 2010,
+   "sha256": "d67717c3970cac1ec8905d6ebefaf70eac94b3fd67c59a4e695e84f0881b6f54"
+  },
+  {
+   "path": "app/caption_rules.py",
+   "size": 24586,
+   "sha256": "fdd992015514eb3fdfbd0723e58b67a985229b1f077ac8d522fd51a1221c39a7"
+  },
+  {
+   "path": "app/core.py",
+   "size": 102414,
+   "sha256": "6e5576b19736ba22e8007c1dcd1a9512efa6964d55d3343c18e6184e28dfc6e0"
+  },
+  {
+   "path": "app/reliability.py",
+   "size": 16933,
+   "sha256": "82e2ef70367e9ac12ded7ca726301b8be65baaf2a212acfd59271bfee43a293b"
+  },
+  {
+   "path": "app/scheduler.py",
+   "size": 6180,
+   "sha256": "6329aad2268861ab1e1d055aa961891a3cf352c86dc7a4684890413673524f2f"
+  },
+  {
+   "path": "app/sync.py",
+   "size": 52098,
+   "sha256": "0465086d8488420d98e825ea9c1acbe3c9927328dfb95c6af2b6ec6ae8d871de"
+  },
+  {
+   "path": "app/telegram_reader.py",
+   "size": 33521,
+   "sha256": "fc11352763038c0dc63a9b68baeebe8f747c499a9e311f963cfebd286011fad2"
+  },
+  {
+   "path": "app/tg_client.py",
+   "size": 2428,
+   "sha256": "683f90f264e5fb55344c4369696205912a2ae3e03ddcace6d5c02fa6ca8b5796"
+  },
+  {
+   "path": "app/ui.py",
+   "size": 97807,
+   "sha256": "526c8c1e5d89e352f4c56f6815f7f373730d1da9e4147fa58905aedb050d57bb"
+  },
+  {
+   "path": "app/updater.py",
+   "size": 8502,
+   "sha256": "a2bc01bd487583a10c4233f392123dea1caf45442f1a37df2a34a0570eaa2dd1"
+  },
+  {
+   "path": "termux/README-AR.md",
+   "size": 1226,
+   "sha256": "65b4d9e86371625b0ef1a00ee4f298e15a902b5add498429e898ca5694d380ca"
+  },
+  {
+   "path": "termux/boot.sh",
+   "size": 275,
+   "sha256": "986fc1827e2cd678c7e24465d051fb2abc225ef84bd1a44b9eedc3ba315824b7"
+  },
+  {
+   "path": "termux/install.sh",
+   "size": 1836,
+   "sha256": "9df9779b32b08a564ab985b5fdfc5ee7e8b6eb854924fd634a0bf02430191369"
+  },
+  {
+   "path": "termux/job.sh",
+   "size": 210,
+   "sha256": "b67a36847367415ea94c72cf5b0dd1148cb4744a26b047fe779a9381bd69797c"
+  },
+  {
+   "path": "termux/run.sh",
+   "size": 382,
+   "sha256": "686b808f3da2013946130a29bbc16e363ba429bf786b855202ba9ee1230f1fca"
+  },
+  {
+   "path": "ابدأ-من-هنا.md",
+   "size": 1206,
+   "sha256": "ce50d3f0c3538a947b0cec67db4bbefbb68bb81c2fb950154ef940b1a3c6a9ee"
+  }
+ ],
+ "total_size": 749244
+}

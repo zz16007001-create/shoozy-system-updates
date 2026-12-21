@@ -1,0 +1,60 @@
+{
+ "version": "2026-12-21-merged-strong-1",
+ "offline": true,
+ "stdlib_only": true,
+ "layer_order": [
+  "channel",
+  "family",
+  "general"
+ ],
+ "rules": [
+  {
+   "id": "code_labelled",
+   "rule": "Labelled Art/Code/كود wins, preserves leading zero, dash and letter O; year-like value accepted only after explicit label.",
+   "positive": "Art 1951 / Code:bm-20676 / Code:013878",
+   "negative": "موديل 2027 without code label"
+  },
+  {
+   "id": "bag_two_prices",
+   "rule": "Keep shop and online prices separately; never choose one.",
+   "positive": "Price shop:500 Price online:520",
+   "negative": "single generic price is not duplicated"
+  },
+  {
+   "id": "after_discount",
+   "rule": "X بدلا من Y and بعد الخصم X return X, never Y.",
+   "positive": "250 بدلا من 350",
+   "negative": "السعر 350 alone is not after-discount"
+  },
+  {
+   "id": "color_sizes",
+   "rule": "Inventory/discount colour lines map colour -> sizes, including one size.",
+   "positive": "بيج 37 38 39 / ابيض 38",
+   "negative": "price/code numbers after colour segment are cut"
+  },
+  {
+   "id": "burn",
+   "rule": "Discount channels only, photo_count > 10 = burn alert; sizes are on photos, not price.",
+   "positive": "discount, 11 photos",
+   "negative": "main/inventory, 20 photos; discount, 10 photos"
+  },
+  {
+   "id": "gold_short_price",
+   "rule": "Gold ب50 or bare number only in gated gold context; reject shipping/increase/booking/phone/grade 316/year.",
+   "positive": "طقم استلس ب50",
+   "negative": "زيادة 50 ج على الشحن"
+  },
+  {
+   "id": "gold_scope",
+   "rule": "Set/dozen/piece scope only when labelled; otherwise unspecified and review if competing amounts.",
+   "positive": "سعر الطقم 1050",
+   "negative": "طقم 100 without scope label"
+  },
+  {
+   "id": "classification",
+   "rule": "Ads/dividers and men/kids are excluded; ambiguity is review.",
+   "positive": "رجالي مقاس 42",
+   "negative": "women does not trigger men"
+  }
+ ]
+}

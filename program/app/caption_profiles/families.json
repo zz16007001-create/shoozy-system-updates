@@ -1,0 +1,114 @@
+{
+ "families": {
+  "bags:discount": {
+   "channels": 4,
+   "section": "bags",
+   "channel_type": "discount",
+   "defaults": {
+    "burn_group": "discount channels only and photo_count > 10; alert only",
+    "color_sizes": "structured colour -> sizes",
+    "prices": "after-discount price wins; bags keep shop and online separately",
+    "ambiguity": "review, never guess"
+   }
+  },
+  "bags:inventory": {
+   "channels": 2,
+   "section": "bags",
+   "channel_type": "inventory",
+   "defaults": {
+    "burn_group": "never by photo count",
+    "color_sizes": "structured colour -> sizes",
+    "prices": "after-discount price wins; bags keep shop and online separately",
+    "ambiguity": "review, never guess"
+   }
+  },
+  "bags:main": {
+   "channels": 55,
+   "section": "bags",
+   "channel_type": "main",
+   "defaults": {
+    "burn_group": "never by photo count",
+    "color_sizes": "written colours only",
+    "prices": "after-discount price wins; bags keep shop and online separately",
+    "ambiguity": "review, never guess"
+   }
+  },
+  "bags:men_kids": {
+   "channels": 1,
+   "section": "bags",
+   "channel_type": "men_kids",
+   "defaults": {
+    "burn_group": "never by photo count",
+    "color_sizes": "written colours only",
+    "prices": "after-discount price wins; bags keep shop and online separately",
+    "ambiguity": "review, never guess"
+   }
+  },
+  "gold:main": {
+   "channels": 28,
+   "section": "gold",
+   "channel_type": "main",
+   "defaults": {
+    "burn_group": "never by photo count",
+    "color_sizes": "written colours only",
+    "prices": "after-discount price wins; bags keep shop and online separately",
+    "ambiguity": "review, never guess"
+   }
+  },
+  "shoes:discount": {
+   "channels": 9,
+   "section": "shoes",
+   "channel_type": "discount",
+   "defaults": {
+    "burn_group": "discount channels only and photo_count > 10; alert only",
+    "color_sizes": "structured colour -> sizes",
+    "prices": "after-discount price wins; bags keep shop and online separately",
+    "ambiguity": "review, never guess"
+   }
+  },
+  "shoes:inventory": {
+   "channels": 5,
+   "section": "shoes",
+   "channel_type": "inventory",
+   "defaults": {
+    "burn_group": "never by photo count",
+    "color_sizes": "structured colour -> sizes",
+    "prices": "after-discount price wins; bags keep shop and online separately",
+    "ambiguity": "review, never guess"
+   }
+  },
+  "shoes:main": {
+   "channels": 19,
+   "section": "shoes",
+   "channel_type": "main",
+   "defaults": {
+    "burn_group": "never by photo count",
+    "color_sizes": "written colours only",
+    "prices": "after-discount price wins; bags keep shop and online separately",
+    "ambiguity": "review, never guess"
+   }
+  },
+  "shoes:men_kids": {
+   "channels": 3,
+   "section": "shoes",
+   "channel_type": "men_kids",
+   "defaults": {
+    "burn_group": "never by photo count",
+    "color_sizes": "written colours only",
+    "prices": "after-discount price wins; bags keep shop and online separately",
+    "ambiguity": "review, never guess"
+   }
+  },
+  "shoes_inventory:inventory": {
+   "channels": 9,
+   "section": "shoes_inventory",
+   "channel_type": "inventory",
+   "defaults": {
+    "burn_group": "never by photo count",
+    "color_sizes": "structured colour -> sizes",
+    "prices": "after-discount price wins; bags keep shop and online separately",
+    "ambiguity": "review, never guess"
+   }
+  }
+ }
+}
