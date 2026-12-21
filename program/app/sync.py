@@ -853,9 +853,11 @@ async def process_jobs(client, conn, db_path=DB_PATH, kinds=None):
                  # Was queued by the UI but never executed anywhere: the automatic upload never ran.
                  from app.ai_upload import process_picks
                  ids = payload.get("item_ids")
-                 def _run(ids=ids):
+                 _re = ids if payload.get("reanalyze") else None
+                 def _run(ids=ids, _re=_re):
                      c2 = db(db_path)
-                     try: return process_picks(c2, db_path, item_ids=ids)
+                     try: return process_picks(c2, db_path, item_ids=ids,
+                                               reanalyze_ids=_re)
                      finally: c2.close()
                  _res = await asyncio.to_thread(_run)
                  evidence = json.dumps({k: len(v) for k, v in (_res or {}).items()}, ensure_ascii=False)

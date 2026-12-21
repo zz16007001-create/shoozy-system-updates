@@ -18,7 +18,8 @@ from app.core import (sizes_from_text, DB_PATH, SECTIONS, db, connect, digest, p
                       item_color_sizes, item_extraction_reasons, digest_window)
 from app.ai_upload import (masked_secrets, save_secrets, upload_status, CATEGORIES,
                            review_queue, review_counts, approve_item, skip_item, save_review_edit,
-                           release_exported_item, test_ai_keys, compare_providers, PROVIDER_INFO)
+                           release_exported_item, test_ai_keys, compare_providers, PROVIDER_INFO,
+                           review_warnings)
 from app.updater import current_version, check_update, apply_update
 
 PAGE = 30
@@ -605,7 +606,7 @@ def _review_photos(cur, plan, edit):
 
 def _review_card(cur, pos, total):
     plan = cur.get('plan') or {}
-    warnings = plan.get('warnings') or ([cur['error']] if cur.get('error') and cur['status'] != 'skipped' else [])
+    warnings = review_warnings(plan, cur.get('error') or '', cur.get('status') or '')
     warn_html = ''.join(f"<div class=warn>{html.escape(str(w))}</div>" for w in warnings)
     sizes_txt = ' '.join(plan.get('sizes') or [])
     meta = (f"<p><b>{html.escape(str(plan.get('name') or cur.get('code') or 'موديل'))}</b> "
@@ -621,7 +622,9 @@ def _review_card(cur, pos, total):
             f"<form method=post action=/review-action><input type=hidden name=item_id value={cur['item_id']}>"
             f"<div class=revbtns><button class=ok type=submit name=action value=approve>صح، اللي بعده</button>"
             f"<a href=\"/review?id={cur['item_id']}&edit=1\">عدّل</a>"
-            f"<button type=submit name=action value=skip>سيبه</button></div></form></div>")
+            f"<button type=submit name=action value=skip>سيبه</button></div></form>"
+            f"<form method=post action=/review-reanalyze><input type=hidden name=item_id value={cur['item_id']}>"
+            f"<button class=done type=submit>أعد تحليل الموديل ده بالمفاتيح والإعدادات الحالية</button></form></div>")
 
 def render_review(conn, item_id=None, edit=False, error='', per=2):
     """Manual review: two models per screen (switchable to four), exactly
@@ -649,9 +652,12 @@ def render_review(conn, item_id=None, edit=False, error='', per=2):
                     f'<a class="{"on" if per == 4 else ""}" href="/review?per=4">أربعة</a></div>')
         cards = ''.join(_review_card(queue[i], i, len(queue))
                         for i in range(pos, min(pos + per, len(queue))))
-        return (head + f"<div class=review><h3>مراجعة قبل الرفع</h3>{progress}{err_html}{switcher}"
+        reanalyze_btn = (f"<form method=post action=/review-reanalyze>"
+                         f"<button class=big>أعد تحليل موديلات المراجعة كلها ({len(queue)}) بالمفاتيح والإعدادات الحالية</button></form>"
+                         f"<p class=hint>لو جهزت الموديلات قبل ما تحفظ مفاتيح أو تغيّر إعدادات، دوس الزر ده: هيعيد تحليل نفس الموديلات من غير ما تختارها من القنوات تاني، وبنفس أسعارك ومصغراتها. المعتمد والمرفوع مش هيتلمس.</p>")
+        return (head + f"<div class=review><h3>مراجعة قبل الرفع</h3>{progress}{err_html}{switcher}{reanalyze_btn}"
                 f"<div class=revgrid>{cards}</div>{upload_btn}</div></body></html>")
-    warnings = plan.get('warnings') or ([cur['error']] if cur.get('error') and cur['status'] != 'skipped' else [])
+    warnings = review_warnings(plan, cur.get('error') or '', cur.get('status') or '')
     warn_html = ''.join(f"<div class=warn>{html.escape(str(w))}</div>" for w in warnings)
     cells = _review_photos(cur, plan, edit=True)
     sizes_txt = ' '.join(plan.get('sizes') or [])
@@ -991,6 +997,19 @@ def make_handler(conn, db_path=DB_PATH):
                 try: _spawn_jobs()
                 except Exception: pass
                 self.send_response(303); self.send_header('Location', '/upload-status'); self.end_headers(); return
+            if path == '/review-reanalyze':
+                iid = int((form.get('item_id') or [0])[0] or 0)
+                _q = [r['item_id'] for r in review_queue(conn)]
+                ids = [iid] if iid in _q else ([] if iid else _q)
+                if ids:
+                    queue_job(conn, 'ai_upload', {'item_ids': ids, 'reanalyze': True})
+                    try: _spawn_jobs()
+                    except Exception: pass
+                msg = (f"بيعيد تحليل {len(ids)} موديل بالمفاتيح والإعدادات الحالية — استنى ثواني وحدّث الصفحة"
+                       if ids else "مفيش موديلات في المراجعة لإعادة تحليلها")
+                self.send_response(303)
+                self.send_header('Location', f"/review?error={quote(msg)}")
+                self.end_headers(); return
             if path == '/review-action':
                 iid = int((form.get('item_id') or [0])[0] or 0)
                 action = (form.get('action') or [''])[0]

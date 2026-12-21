@@ -707,6 +707,8 @@ def validate_review(review, item, photo_count, photo_paths=None, photo_msg_ids=N
             if not (1<=idx<=photo_count): continue
             if not name:
                 warnings.append("لون من غير اسم اتشال من الخطة"); continue
+            if name == "لون غير مؤكد":
+                warnings.append("الذكاء ما أكدش لون الصورة دي — الاعتماد محجوب لحد ما تأكد اللون في «عدل» أو تعيد التحليل")
             if cap_cols and name not in cap_cols:
                 fam_cands=[x for x in cap_cols if color_family(x) is not None and color_family(x)==color_family(name)]
                 if len(fam_cands)==1:
@@ -1386,6 +1388,42 @@ def review_counts(conn):
         out[status]=n
     return out
 
+def unconfirmed_colors(plan):
+    """Colour rows that still block approval (shoes/bags only)."""
+    if not plan or plan.get("category") in ("gold","watches"):
+        return []
+    return [c for c in plan.get("colors") or []
+            if not normalize_color(c.get("name"))
+            or normalize_color(c.get("name")) == "لون غير مؤكد"]
+
+def review_warnings(plan, error="", status=""):
+    """Warnings shown in review, derived live from the plan itself.
+
+    A stored warning can be lost (old plan, edit-save stripping the
+    failure line); an unconfirmed colour or an unconfirmed manual
+    draft must still show its Arabic reason and that approval is
+    blocked, never appear silently."""
+    plan = plan or {}
+    out = [str(w) for w in plan.get("warnings") or [] if str(w).strip()]
+    if not out and error and status != "skipped":
+        out = [str(error)]
+    reason = str(plan.get("ai_failure_reason") or "").strip()
+    if unconfirmed_colors(plan):
+        msg = ("الألوان لسه غير مؤكدة — تحليل الصور ما أكدهاش"
+               + (f" ({reason})" if reason else "")
+               + "؛ الاعتماد محجوب لحد ما تأكد كل لون وصورته في «عدل» وتحفظ، "
+                 "أو دوس «أعد التحليل» بعد حفظ المفاتيح والإعدادات")
+        if not any("الاعتماد محجوب" in w for w in out):
+            out.insert(0, msg)
+    if plan.get("manual_fallback") and not plan.get("manual_confirmed"):
+        msg = ("دي مسودة يدوية لأن تحليل الصور ما كملش"
+               + (f" ({reason})" if reason else "")
+               + " — الاعتماد محجوب لحد ما تراجع القسم والنوع وكل لون وصورته في «عدل» وتحفظ، "
+                 "أو تعيد التحليل بالمفاتيح والإعدادات الحالية")
+        if not any("مسودة يدوية" in w for w in out):
+            out.insert(0, msg)
+    return list(dict.fromkeys(out))
+
 def photos_changed(conn,item_id,plan):
     """The plan's photo numbers (1,2,3...) mean 'the Nth photo of this item'. If a later sync regrouped the
     post and its photos changed, those numbers would silently point at other pictures."""
@@ -1538,7 +1576,12 @@ def save_review_edit(conn,item_id,plan,price):
     if _total<=8 and len(plan.get("colors") or [])<=8:
         plan["warnings"]=[w for w in plan["warnings"] if "أكثر من 8" not in str(w)]
     plan["manual_confirmed"]=True  # saving the edit form = owner reviewed it
-    plan["warnings"]=[w for w in plan["warnings"] if not str(w).startswith("الذكاء فشل")]
+    if unconfirmed_colors(plan):
+        # An edit-save must not erase why colours are unconfirmed.
+        plan["warnings"]=review_warnings(plan)
+    else:
+        plan["warnings"]=[w for w in plan["warnings"] if not str(w).startswith("الذكاء فشل")]
+        plan.pop("ai_failure_reason",None)
     plan.pop("approved_price",None)
     _dims=None
     _row=conn.execute("SELECT sizes FROM items WHERE id=?",(item_id,)).fetchone()
@@ -1777,12 +1820,13 @@ def manual_fallback_plan(item, photo_count, reason):
             "photo_selection_required":bool(cat in ("gold","watches") and photo_count>8),
             "photo_count_total":photo_count,
             "description":safe_description(cat_name,sub,[],sizes if cat=="shoes" else []),
+            "ai_failure_reason":str(reason),
             "warnings":[f"الذكاء فشل ({reason}) — دي مسودة يدوية، أكد القسم والنوع وكل لون وصورته قبل صح"],
             "merchant_price":item.get("price"),"photo_mismatch":False,
             "photo_report":[{"index":i,"status":"محتاجة تأكيد يدوي"} for i in range(1,photo_count+1)]}
 
 def process_picks(conn, db_path, item_ids=None, site=None, provider_list=None,
-                  catalog=None):
+                  catalog=None, reanalyze_ids=None):
     """Prepare picked models for MANUAL review. Never uploads.
 
     After خلصت: duplicate check, original-photo check, AI prep and
@@ -1800,10 +1844,18 @@ def process_picks(conn, db_path, item_ids=None, site=None, provider_list=None,
         wanted = {int(x) for x in item_ids}; rows = [r for r in rows if r["id"] in wanted]
     # Never overwrite a plan the user is reviewing/approved/skipped, and
     # never redo finished models. Held models are retried (photos/AI).
+    # Explicit re-analysis (button in review, after keys/settings change)
+    # may redo awaiting_review/skipped models only — never approved or
+    # uploaded ones — without re-picking them from the channels.
+    reanalyze = {int(x) for x in (reanalyze_ids or [])}
+    if reanalyze:
+        reanalyze = {r[0] for r in conn.execute(
+            "SELECT item_id FROM upload_items WHERE status IN "
+            "('awaiting_review','skipped')") if r[0] in reanalyze}
     busy = {r["item_id"] for r in conn.execute(
         "SELECT item_id FROM upload_items WHERE status IN "
         "('uploaded','duplicate','awaiting_review','skipped','approved','failed')")}
-    rows = [r for r in rows if r["id"] not in busy]
+    rows = [r for r in rows if r["id"] not in busy or r["id"] in reanalyze]
     results = {"awaiting_review": [], "duplicate": [], "held": [], "failed": [], "repair_needed": []}
     if not rows: return results
     try:
@@ -1818,6 +1870,7 @@ def process_picks(conn, db_path, item_ids=None, site=None, provider_list=None,
     dead = set(); lock = threading.Lock(); provider_failures = {}
     prepared = []; batch_codes={}; batch_stripped={}; batch_gold=[]
     for r in conn.execute("SELECT i.id,i.code FROM items i JOIN upload_items u ON u.item_id=i.id WHERE u.status IN ('approved','uploaded','awaiting_review','failed')"):
+        if r["id"] in reanalyze: continue  # itself, being re-analysed
         if r["code"]:
             batch_codes.setdefault(normalize_code(r["code"]),r["id"])
             if len(_code_stripped(r["code"]))>=3:
@@ -1926,7 +1979,9 @@ def process_picks(conn, db_path, item_ids=None, site=None, provider_list=None,
     # provider is still skipped by everyone after it.
     outcomes = {}
     for pr in prepared:
-        cached = conn.execute("SELECT result FROM ai_cache WHERE hash=?", (pr["key"],)).fetchone()
+        # Re-analysis after a keys/settings change must really re-run.
+        cached = None if pr["item"]["id"] in reanalyze else conn.execute(
+            "SELECT result FROM ai_cache WHERE hash=?", (pr["key"],)).fetchone()
         if cached:
             try:
                 review = json.loads(cached[0])
@@ -1987,6 +2042,25 @@ def process_picks(conn, db_path, item_ids=None, site=None, provider_list=None,
     set_setting(conn, "last_upload_run", json.dumps(
         {k: len(v) for k, v in results.items()}, ensure_ascii=False))
     return results
+
+def reanalyze_review_items(conn, db_path, item_ids=None, site=None,
+                           provider_list=None, catalog=None):
+    """Re-run image analysis for models already in review (all of them,
+    or the given ones) with the current keys/settings. Picks, prices
+    and thumbnails stay; approved/uploaded models are never touched."""
+    ensure_schema(conn)
+    ids = [r[0] for r in conn.execute(
+        "SELECT item_id FROM upload_items WHERE status IN "
+        "('awaiting_review','skipped') ORDER BY updated_at,item_id")]
+    if item_ids is not None:
+        wanted = {int(x) for x in item_ids}
+        ids = [i for i in ids if i in wanted]
+    if not ids:
+        return {"awaiting_review": [], "duplicate": [], "held": [],
+                "failed": [], "repair_needed": []}
+    return process_picks(conn, db_path, item_ids=ids, site=site,
+                         provider_list=provider_list, catalog=catalog,
+                         reanalyze_ids=ids)
 
 prepare_picks = process_picks
 
