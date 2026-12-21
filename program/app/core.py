@@ -37,7 +37,10 @@ def db(path=":memory:"):
   if col not in pcols:c.execute(f"ALTER TABLE picks ADD COLUMN {col} {typ}")
  ensure_reliability_schema(c)
  c.execute("CREATE INDEX IF NOT EXISTS idx_items_code ON items(code)");c.execute("CREATE INDEX IF NOT EXISTS idx_items_section_date ON items(section,posted_at)");c.execute("CREATE INDEX IF NOT EXISTS idx_photos_hash ON photos(photo_hash)")
- c.commit();return c
+ c.commit()
+ try:repair_orphan_duplicates(c)
+ except Exception:pass
+ return c
 
 def connect(path):
  """Light per-request connection (no schema work). The web UI opens one per request:
@@ -647,7 +650,7 @@ def item_block_reason(text,photo_count,section,price=None,code=None,duplicate_of
  burn=burn_group_reason(text,photo_count,section,channel_name)
  if burn:return burn
  if duplicate_of:
-  return f"تكرار كود داخل الدفعة — النسخة دي محجوبة صراحة، اختار البند الأول بس (رسالة {duplicate_of})"
+  return f"تكرار كود — دي نسخة أقدم محجوبة صراحة، أحدث نسخة هي القابلة للاختيار (رسالة {duplicate_of})"
  low=norm(text or "").lower()
  if price is None and any(w in low for w in DIVIDER_WORDS):
   return "فاصل/إعلان كولكشن بلا سعر — محجوب عن الاختيار والاعتماد"
@@ -656,6 +659,81 @@ def item_block_reason(text,photo_count,section,price=None,code=None,duplicate_of
  if price is None:
   return "بلا سعر مقروء من التاجر — محجوب عن الاختيار والاعتماد لحد ما يظهر سعره في بوست واضح"
  return None
+DEFICIENCY_PREFIX="أحدث نسخة ناقصة"
+def newest_deficiency_warning(price,photo_count,older_prices,older_photo_counts):
+ """User rule: the NEWEST copy of a repeated code is the selectable one
+ and older copies are blocked, even when an older copy is more complete.
+ A deficiency in the newest copy is never silently patched from the
+ older one; it surfaces as this warning on the card and in review, and
+ approval stays blocked until he acknowledges it in «عدل»."""
+ lacks=[]
+ if price is None and any(x is not None for x in older_prices):lacks.append("سعر التاجر مش مكتوب فيها")
+ if int(photo_count or 0)<max([int(x or 0) for x in older_photo_counts]+[0]):lacks.append("صورها أقل من نسخة أقدم")
+ if not lacks:return None
+ return (f"{DEFICIENCY_PREFIX}: دي أحدث نسخة وهي القابلة للاختيار والأقدم محجوبة، "
+         f"بس {' و'.join(lacks)} — اتأكد بنفسك في المراجعة قبل الاعتماد")
+def override_deficiency_block(block,grouping_warning):
+ """The newest duplicate primary stays selectable despite a missing
+ merchant price/photos; the deficiency warning above gates approval."""
+ if block and str(grouping_warning or "").startswith(DEFICIENCY_PREFIX) and (
+    str(block).startswith("بلا سعر") or str(block).startswith("صفر صور")):
+  return None
+ return block
+
+def repair_orphan_duplicates(c):
+ """Duplicate-code rule (user, 21 Dec 2026): the NEWEST copy stays
+ present and selectable, older copies are blocked. Retention cleanup
+ deleting the older primary must never leave a blocked copy with nothing
+ to pick, and legacy data where the older copy was primary is swapped.
+ If the newest copy lacks a price/photos an older copy has, it is still
+ the selectable one; the deficiency is a visible warning, never a
+ silent substitution. Runs on database open (existing phone data heals
+ after an update with no re-sync), after retention cleanup, and at the
+ start of every display/pick path (preview, digest, discounts, jard,
+ search). Already-picked models are never touched."""
+ total=0
+ for _pass in range(64):
+  rows=[dict(r) for r in c.execute("SELECT i.*,ch.name channel_name FROM items i LEFT JOIN channels ch ON ch.id=i.channel_id WHERE i.duplicate_of_msg_id IS NOT NULL")]
+  if not rows:break
+  groups={}
+  for r in rows:groups.setdefault((r.get("channel_id"),r["duplicate_of_msg_id"]),[]).append(r)
+  changed=0
+  for (ch_id,primary_msg),dups in groups.items():
+   prim=c.execute("SELECT i.*,ch.name channel_name FROM items i LEFT JOIN channels ch ON ch.id=i.channel_id WHERE i.channel_id=? AND i.msg_id=?",(ch_id,primary_msg)).fetchone()
+   prim=dict(prim) if prim else None
+   if prim and prim.get("duplicate_of_msg_id"):continue  # chain: its own group decides first
+   copies=dups+([prim] if prim else [])
+   _codes={normalize_code(d.get("code")) for d in copies if d.get("code")}
+   if any(d.get("status")=="picked" for d in copies):continue
+   if _codes and any(normalize_code(r[0]) in _codes for r in c.execute("SELECT i.code FROM picks p JOIN items i ON i.id=p.item_id WHERE i.channel_id=?",(ch_id,))):continue
+   newest=max(copies,key=lambda d:int(d["msg_id"]))
+   if newest.get("status") in ("alert","ignored"):continue  # exclusion/burn wins over duplicate rule
+   older=[d for d in copies if d["id"]!=newest["id"]]
+   warn=newest_deficiency_warning(newest.get("price"),newest.get("photo_count"),
+        [d.get("price") for d in older],[d.get("photo_count") for d in older])
+   if prim and newest["id"]==prim["id"]:
+    # Newest already primary: only surface/clear its deficiency state.
+    block=item_block_reason(newest.get("text"),newest.get("photo_count"),newest.get("section"),newest.get("price"),newest.get("code"),None,newest.get("channel_name"))
+    block=override_deficiency_block(block,warn)
+    cur_warn=newest.get("grouping_warning")
+    new_warn=warn if warn else (None if str(cur_warn or "").startswith(DEFICIENCY_PREFIX) else cur_warn)
+    if block!=(newest.get("block_reason") or None) or new_warn!=cur_warn:
+     c.execute("UPDATE items SET block_reason=?,grouping_warning=? WHERE id=?",(block,new_warn,newest["id"]));changed+=1
+    continue
+   block=item_block_reason(newest.get("text"),newest.get("photo_count"),newest.get("section"),newest.get("price"),newest.get("code"),None,newest.get("channel_name"))
+   block=override_deficiency_block(block,warn)
+   if not warn and not prim:
+    warn="تكرار كود: النسخة الأصلية مش موجودة، فأحدث نسخة بقت هي القابلة للاختيار"
+   c.execute("UPDATE items SET duplicate_of_msg_id=NULL,block_reason=?,grouping_warning=? WHERE id=?",(block,warn,newest["id"]))
+   for other in older:
+    oblock=item_block_reason(other.get("text"),other.get("photo_count"),other.get("section"),other.get("price"),other.get("code"),newest["msg_id"],other.get("channel_name"))
+    c.execute("UPDATE items SET duplicate_of_msg_id=?,block_reason=?,grouping_warning=? WHERE id=?",(newest["msg_id"],oblock,f"تكرار كود — دي نسخة أقدم محجوبة صراحة، أحدث نسخة هي القابلة للاختيار (رسالة {newest['msg_id']})",other["id"]))
+   changed+=1
+  total+=changed
+  if not changed:break
+ if total:c.commit()
+ return total
+
 def ingest(c,channel_id,msg_id,text,folder="",photo_count=0,grouped_id=None,thumb=None,posted_at=None,section=None,grouping_warning=None,photo_reasons=None,duplicate_of=None,channel_name=None):
  section=section or channel_section(folder)
  burn=burn_group_reason(text,photo_count,section,channel_name)
@@ -671,7 +749,7 @@ def ingest(c,channel_id,msg_id,text,folder="",photo_count=0,grouped_id=None,thum
   d["extraction_reasons"]=list(dict.fromkeys(list(d.get("extraction_reasons") or [])+["excluded_men_kids" if (men_kids(text) or is_men_kids_channel(channel_name or "",channel_id)) else "excluded_ad_or_divider"]))
  posted_at=posted_at or datetime.now(timezone.utc).isoformat()
  existed=c.execute("SELECT id,status FROM items WHERE channel_id=? AND msg_id=?",(channel_id,msg_id)).fetchone()
- block=excluded or item_block_reason(text,photo_count,section,d["price"],d["code"],duplicate_of,channel_name)
+ block=excluded or override_deficiency_block(item_block_reason(text,photo_count,section,d["price"],d["code"],duplicate_of,channel_name),grouping_warning)
  picked=bool(existed and c.execute("SELECT 1 FROM picks WHERE item_id=?",(existed[0],)).fetchone())
  if burn and not picked: status="alert"
  elif excluded and not picked: status="ignored"
@@ -697,6 +775,8 @@ def search_code(c,query,limit=200):
  Matches the parsed code AND codes that only appear inside the post text. Exact matches first."""
  q=normalize_code(query)
  if not q:return []
+ try:repair_orphan_duplicates(c)
+ except Exception:pass
  text_ok=not (q.isdigit() and len(q)<4)   # short numbers would match prices: code column only
  out=[]
  for r in c.execute("SELECT i.*,"+THUMB_FALLBACK+",ch.name channel_name,ch.section channel_section FROM items i LEFT JOIN channels ch ON ch.id=i.channel_id WHERE i.status!='alert' ORDER BY i.posted_at DESC,i.id DESC"):
@@ -711,15 +791,25 @@ def search_code(c,query,limit=200):
  for r in dedupe_rows(out)[:limit]:groups.setdefault((r.get('channel_id'),r.get('channel_name'),r.get('section')),[]).append(r)
  return [{'channel_id':k[0],'channel_name':k[1],'section':k[2],'items':v} for k,v in groups.items()]
 def dedupe_rows(rows,cross_channel=False):
+ """One row per code: the newest selectable copy (user rule), with a
+ repeat count. A blocked newest copy never hides a selectable older one
+ from another channel in the digest; within a channel the repair pass
+ has already made the newest copy the selectable one."""
  seen={};out=[]
- for r in rows:
+ def _key(r):
   scope=(r.get('category'),) if cross_channel else (r.get('channel_id'),)
-  key=scope+(normalize_code(r.get('code')),) if r.get('code') else scope+('hash:'+str(r.get('photo_hash')),) if r.get('photo_hash') else scope+('id:'+str(r.get('id')),)
+  return scope+(normalize_code(r.get('code')),) if r.get('code') else scope+('hash:'+str(r.get('photo_hash')),) if r.get('photo_hash') else scope+('id:'+str(r.get('id')),)
+ def _newness(r):return (str(r.get('posted_at') or ''),int(r.get('msg_id') or 0),int(r.get('id') or 0))
+ for r in rows:
+  key=_key(r)
   if key in seen:
    old=seen[key];old['repeat_count']=old.get('repeat_count',1)+1
-   # A newer incomplete/blocked repost must not hide the selectable original.
-   if (old.get('block_reason') and not r.get('block_reason')) or \
-      (not r.get('block_reason') and int(r.get('photo_count') or 0)>int(old.get('photo_count') or 0)):
+   old_block=override_deficiency_block(old.get('block_reason'),old.get('grouping_warning'))
+   r_block=override_deficiency_block(r.get('block_reason'),r.get('grouping_warning'))
+   swap=False
+   if old_block and not r_block:swap=True
+   elif bool(old_block)==bool(r_block) and _newness(r)>_newness(old):swap=True
+   if swap:
     keep=old['repeat_count'];old.update(dict(r));old['repeat_count']=keep
   else:r=dict(r);r['repeat_count']=1;seen[key]=r;out.append(r)
  return out
@@ -852,7 +942,10 @@ def cleanup(c,days=None,protected_channel_ids=None):
   c.execute("DELETE FROM jobs WHERE status IN ('done','dead') AND created_at<?",((datetime.now(timezone.utc)-timedelta(days=90)).isoformat(),))
   c.execute("DELETE FROM audit_events WHERE created_at<?",((datetime.now(timezone.utc)-timedelta(days=180)).isoformat(),))
  except Exception:pass
- c.commit();return len(old)
+ c.commit()
+ try:repair_orphan_duplicates(c)
+ except Exception:pass
+ return len(old)
 
 def cleanup_full(c,keep_days=7):
  """Full-size downloads are only needed until the model is uploaded / copied to the gallery.
@@ -994,6 +1087,8 @@ def digest(c,category=None,now=None):
  on the website is hidden from the digest ONLY: it stays in the database
  and in manual preview/search. Men/kids channels never enter; Danila is
  a main gold channel in the account-17 folder/profile and stays."""
+ try:repair_orphan_duplicates(c)
+ except Exception:pass
  start,end=digest_window(now)
  q="SELECT i.*,"+THUMB_FALLBACK+",ch.name channel_name FROM items i LEFT JOIN channels ch ON ch.id=i.channel_id WHERE i.status='new' AND i.posted_at>=? AND i.posted_at<? AND COALESCE(i.section,CASE i.category WHEN 'shoes' THEN 'shoes_main' ELSE i.category END) IN ('shoes_main','bags','gold')";a=[start,end]
  if category:q+=" AND i.category=?";a.append(category)
@@ -1053,6 +1148,8 @@ def _day_bound(v,end=False):
  bound=datetime.combine(d,time(23,59,59,999999) if end else time(0,0),tzinfo=tz)
  return bound.astimezone(timezone.utc).isoformat()
 def preview_items(c,section=None,channel_id=None,date_from=None,date_to=None,price_from=None,price_to=None,min_sizes=None,q=None,color=None,include_excluded=False):
+ try:repair_orphan_duplicates(c)
+ except Exception:pass
  query="SELECT i.*,"+THUMB_FALLBACK+",ch.name channel_name FROM items i LEFT JOIN channels ch ON ch.id=i.channel_id WHERE i.status!='alert'"+("" if include_excluded else " AND i.status!='ignored'")+" AND i.posted_at>=?";a=[preview_cutoff(c=c)]
  if section:
   sections=tuple(section) if isinstance(section,(list,tuple,set)) else (section,)
@@ -1089,13 +1186,15 @@ def pick(c,item_id,price,target='website',profit=None,sizes_text=None,chosen_pho
  """chosen_photos: list of Telegram photo message ids of the available colour(s) (discount posts)."""
  if target not in ('website','facebook'):raise ValueError('target')
  if price is None or float(price)<=0:raise ValueError("price")
+ try:repair_orphan_duplicates(c)
+ except Exception:pass
  row=c.execute("SELECT * FROM items WHERE id=?",(item_id,)).fetchone()
  if not row:raise ValueError("الموديل مش موجود")
  rd=dict(row)
  # Recompute live: a legacy row may predate block_reason, and photos/price
  # may have been repaired since ingest.
  _ch=c.execute("SELECT name FROM channels WHERE id=?",(rd.get("channel_id"),)).fetchone()
- block=rd.get("block_reason") or item_block_reason(rd.get("text"),rd.get("photo_count"),rd.get("section"),rd.get("price"),rd.get("code"),rd.get("duplicate_of_msg_id"),_ch[0] if _ch else None)
+ block=override_deficiency_block(rd.get("block_reason") or item_block_reason(rd.get("text"),rd.get("photo_count"),rd.get("section"),rd.get("price"),rd.get("code"),rd.get("duplicate_of_msg_id"),_ch[0] if _ch else None),rd.get("grouping_warning"))
  if rd.get("status") in ("alert","ignored") or block:
   raise ValueError(block or "البند ده محجوب عن الاختيار")
  if rd.get("code"):
@@ -1479,7 +1578,10 @@ def repair(c):
    c.execute("UPDATE items SET status=?,code=?,price=?,price_shop=?,sizes=?,block_reason=? WHERE id=?",(st,d["code"],d["price"],d["price_shop"],d["sizes"],block,r[0]))
   c.execute("UPDATE items SET duplicate_of_msg_id=?,extraction_status=?,extraction_reasons=?,color_sizes_json=?,written_colors_json=?,price_scope=?,profile_layer=? WHERE id=?",(_dup,d.get("extraction_status"),json.dumps(d.get("extraction_reasons") or [],ensure_ascii=False),json.dumps(d.get("color_sizes") or {},ensure_ascii=False),json.dumps(d.get("written_colors") or [],ensure_ascii=False),d.get("price_scope"),d.get("profile_layer"),r[0]))
   n+=1
- c.commit();return n
+ c.commit()
+ try:repair_orphan_duplicates(c)
+ except Exception:pass
+ return n
 
 
 def discount_ambiguity(text):

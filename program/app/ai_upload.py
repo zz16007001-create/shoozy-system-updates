@@ -35,7 +35,7 @@ from app.reliability import ensure_reliability_schema, image_fingerprint, finger
 from app.core import (db, get_setting, set_setting, normalize_code, norm, is_original_photo,
                       parse_caption_sizes, parse_details, safe_description, description_problems, dhash_image,
                       merchant_numbers, caption_colors, plan_size_gap, discount_ambiguity,
-                      item_block_reason, catalog_product_problems, catalog_by_code,
+                      item_block_reason, override_deficiency_block, catalog_product_problems, catalog_by_code,
                       catalog_gold_match, export_archive, source_fingerprint)
 
 SITE = "https://el-ammar-store.pages.dev"
@@ -1462,7 +1462,7 @@ def _final_plan_problems(conn,item_id,plan,price):
     photo_count=conn.execute("SELECT count(*) FROM photos WHERE item_id=?",(item_id,)).fetchone()[0]
     _row=conn.execute("SELECT text,price,code,photo_count,section,status,block_reason,duplicate_of_msg_id,grouping_warning FROM items WHERE id=?",(item_id,)).fetchone()
     if _row:
-        _block=_row["block_reason"] or item_block_reason(_row["text"],_row["photo_count"],_row["section"],_row["price"],_row["code"],_row["duplicate_of_msg_id"])
+        _block=override_deficiency_block(_row["block_reason"] or item_block_reason(_row["text"],_row["photo_count"],_row["section"],_row["price"],_row["code"],_row["duplicate_of_msg_id"]),_row["grouping_warning"])
         if _row["status"] in ("alert","ignored") or _block:
             problems.append(_block or "البند محجوب عن الاعتماد")
     if plan.get("subcategory_unapproved"):
@@ -1877,7 +1877,7 @@ def process_picks(conn, db_path, item_ids=None, site=None, provider_list=None,
                 batch_stripped.setdefault(_code_stripped(r["code"]),(r["id"],r["code"]))
     for item in rows:
         iid = item["id"]
-        block = item.get("block_reason") or item_block_reason(item.get("text"), item.get("photo_count"), item.get("section"), item.get("price"), item.get("code"), item.get("duplicate_of_msg_id"))
+        block = override_deficiency_block(item.get("block_reason") or item_block_reason(item.get("text"), item.get("photo_count"), item.get("section"), item.get("price"), item.get("code"), item.get("duplicate_of_msg_id")), item.get("grouping_warning"))
         if item.get("status") in ("alert", "ignored") or block:
             _set_status(conn, iid, "held", "blocked", error=block or "البند محجوب عن التجهيز والرفع")
             results["held"].append((iid, block)); continue

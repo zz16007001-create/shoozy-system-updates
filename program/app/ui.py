@@ -14,7 +14,7 @@ from app.core import (sizes_from_text, DB_PATH, SECTIONS, db, connect, digest, p
                       channel_section, color_sizes, color_ranges, search_code, image_search,
                       dhash_bytes, get_setting, set_sync_progress, sync_status,
                       queue_job, retention_days, request_sync_cancel,
-                      photo_ids_by_ordinal, rehash_all, DEFAULT_DAYS, burn_alerts,
+                      photo_ids_by_ordinal, rehash_all, DEFAULT_DAYS, burn_alerts, override_deficiency_block,
                       item_color_sizes, item_extraction_reasons, digest_window)
 from app.ai_upload import (masked_secrets, save_secrets, upload_status, CATEGORIES,
                            review_queue, review_counts, approve_item, skip_item, save_review_edit,
@@ -239,7 +239,7 @@ def card(it, mode='website'):
     img = _card_img(it)
     code = html.escape(str(it.get('code') or 'بدون كود'))
     photos = it.get('photo_count') or 0
-    blocked = it.get('block_reason')
+    blocked = override_deficiency_block(it.get('block_reason'), it.get('grouping_warning'))
     warn = ''
     if it.get('grouping_warning'):
         warn += f"<br><span class=blocked>{html.escape(str(it['grouping_warning']))}</span>"

@@ -5,7 +5,7 @@ the existing acct17 session via tg.py get_client (session lock prevents
 concurrent use, which killed a session on 13 Dec)."""
 import asyncio, re, sys
 from datetime import timedelta
-from app.core import db, ingest, is_ad, parse_details, channel_kind, burn_group_reason, uniform_price_caption, normalize_code, same_code_ignoring_leading_zeros
+from app.core import db, ingest, is_ad, parse_details, channel_kind, burn_group_reason, uniform_price_caption, normalize_code, same_code_ignoring_leading_zeros, newest_deficiency_warning
 
 FOLDERS = ("احذية", "شنط", "دهب")
 # Telegram-preview sections also need the separate جرد folder: most jard
@@ -490,9 +490,10 @@ def group_messages(msgs, prior_direction=None, info=None, section=None, channel_
             model["grouping_warning"]=burn
         elif uniform_price_caption(model["text"] or ""):
             model["grouping_warning"]="مجموعة سعر موحد: تفكيك صورة صورة وكود مطبوع قبل أي عرض/رفع"
-    # Duplicate code inside one batch: exactly ONE selectable item. The
-    # primary is the most complete copy (price + photos); every other copy
-    # is explicitly blocked with duplicate_of pointing at the primary.
+    # Duplicate code inside one batch: exactly ONE selectable item. User
+    # rule: the NEWEST copy is the selectable primary and older copies are
+    # blocked, even when an older copy is more complete; a deficiency in
+    # the newest copy becomes a visible warning, never a substitution.
     by_code={}
     for model in models:
         _raw=parse_details(model["text"] or "")["code"] or ""
@@ -501,14 +502,16 @@ def group_messages(msgs, prior_direction=None, info=None, section=None, channel_
         if code:by_code.setdefault(code,[]).append(model)
     for code,group in by_code.items():
         if len(group)<2:continue
-        def _score(m):
-            d=parse_details(m["text"] or "")
-            return (1 if d["price"] else 0, min(int(m.get("photo_count") or 0),8), -int(m["msg_id"]))
-        primary=max(group,key=_score)
-        for model in group:
-            if model is primary:continue
+        primary=max(group,key=lambda m:int(m["msg_id"]))
+        older=[m for m in group if m is not primary]
+        warn=newest_deficiency_warning(parse_details(primary["text"] or "")["price"],
+            primary.get("photo_count"),
+            [parse_details(m["text"] or "")["price"] for m in older],
+            [m.get("photo_count") for m in older])
+        if warn and not primary.get("grouping_warning"):primary["grouping_warning"]=warn
+        for model in older:
             model["duplicate_of"]=primary["msg_id"]
-            model["grouping_warning"]=f"تكرار كود داخل الدفعة — النسخة دي محجوبة صراحة، اختار البند الأول بس (رسالة {primary['msg_id']})"
+            model["grouping_warning"]=f"تكرار كود — دي نسخة أقدم محجوبة صراحة، أحدث نسخة هي القابلة للاختيار (رسالة {primary['msg_id']})"
     # Dropped leading zero inside one batch: warn on both, merge neither.
     coded=[(normalize_code(parse_details(m["text"] or "")["code"]),m) for m in models]
     for i,(code_a,model_a) in enumerate(coded):
