@@ -5,7 +5,7 @@ import hashlib, json, math, os, re, sqlite3, urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "6.3.1"
+VERSION = "6.3.2"
 JOB_KINDS = ("download_thumbs", "download_full", "ai_upload", "upload_approved")
 TERMINAL_JOB = ("done", "dead")
 

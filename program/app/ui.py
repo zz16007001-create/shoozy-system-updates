@@ -936,6 +936,7 @@ def make_handler(conn, db_path=DB_PATH):
                                 f"(الحالي {html.escape(info['current_version'])}) — الحجم {info['total_size']//1024} كيلوبايت</p>"
                                 f"<ul>{changes}</ul>"
                                 "<form method=post action=/program-update-apply>"
+                                f"<input type=hidden name=_token value={html.escape(_local_token(db_path) if db_path != ':memory:' else 'test-token', quote=True)}>"
                                 "<button class=done>حدّث دلوقتي</button></form>"
                                 "<p class=hint>هيتعمل نسخة رجوع الأول، والكود بس هو اللي هيتستبدل، وبعدها البرنامج هيعيد تشغيل نفسه.</p>")
                     else:

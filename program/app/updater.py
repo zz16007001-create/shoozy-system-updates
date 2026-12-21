@@ -5,7 +5,7 @@ The manifest lists every code file with its size and SHA-256. Nothing is
 replaced until every file has downloaded and verified. User data, secrets,
 the Telegram session and thumbnails live under data/ and are never touched.
 """
-import hashlib, json, os, py_compile, re, shutil, urllib.request
+import hashlib, json, os, py_compile, re, shutil, urllib.parse, urllib.request
 from pathlib import Path
 
 # Dedicated public GitHub repository, program code only. It must be
@@ -101,7 +101,7 @@ def check_update(fetch=None, current=None):
 
 def _download_verified(manifest, stage, fetch):
     for f in manifest["files"]:
-        url = UPDATE_FILES_BASE + f["path"]
+        url = UPDATE_FILES_BASE + urllib.parse.quote(f["path"])
         try:
             data = fetch(url)
         except Exception as e:

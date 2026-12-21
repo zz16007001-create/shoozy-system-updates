@@ -1,29 +1,30 @@
 {
- "version": "6.3.1",
+ "version": "6.3.2",
  "changes": [
-  "إصلاح نماذج الذكاء الافتراضية: أوبن راوتر نموذج صور مجاني متاح الآن، وزد إيه آي النسخة المجانية، وجيميني الخفيف زي ما هو",
-  "الافتراضيات القديمة المحفوظة تتحدث تلقائيًا، وأي نموذج كتبته بنفسك وأي مفتاح ما بيتلمسش"
+  "إصلاح زر حدّث دلوقتي: صفحة نتيجة الفحص تحمل رمز الحماية من الخادم فالضغطة من داخل البرنامج ما بتترفضش",
+  "الحماية زي ما هي: طلب بلا رمز أو برمز غلط أو من خارج البرنامج مرفوض",
+  "نماذج الذكاء الافتراضية المجانية من 6.3.1 زي ما هي، وبياناتك ومفاتيحك ما بتتلمسش"
  ],
  "files": [
   {
    "path": "CHANGES-AR.md",
-   "size": 29069,
-   "sha256": "b2b76b0f21de2541c69955fa570d5096d4c59d8476db943af14d93004cca29b1"
+   "size": 29846,
+   "sha256": "16a5ef1ce2b5d7eb5040c708c5172ffe87310ab3f4621d6228c0001f71bd68f5"
   },
   {
    "path": "README.md",
    "size": 10918,
-   "sha256": "e8e209cc6a5c4ea7ea5c2674629a7141fcac2d47d0516009f72e1397003c2770"
+   "sha256": "d0f27c93327a5df362e064e93af04dd02273aae91ac5b72b5b79c8a84bead7be"
   },
   {
    "path": "TRIAL-AR.md",
    "size": 4610,
-   "sha256": "e5cf67206f96d1700e717abc8829668afc20b9fb0942587c102eb4ac12f3faa5"
+   "sha256": "e2aaee981d11c157d39f1a5ae1f779a1e53a5d87ab56995fc7345d29551c1331"
   },
   {
    "path": "VERSION",
    "size": 6,
-   "sha256": "7cdda63521056eb3356e4e847a611d1e4df4afef8547ac846b98cd91fc8dec47"
+   "sha256": "c5f18c23020dd668e13ffdf806ad41073ff67a0be3a066774120ff060a1c87aa"
   },
   {
    "path": "app/__init__.py",
@@ -63,7 +64,7 @@
   {
    "path": "app/reliability.py",
    "size": 16933,
-   "sha256": "b3904141ba6e39b8d2a3ce7e9caafbdd0d00fb3bcc322cbc27b1ac5ae25f6c00"
+   "sha256": "647a1802caa9f7f83bb6a21eb7096264d3571eb222dc7519d9c678e1ec45bb8f"
   },
   {
    "path": "app/scheduler.py",
@@ -87,13 +88,13 @@
   },
   {
    "path": "app/ui.py",
-   "size": 97807,
-   "sha256": "526c8c1e5d89e352f4c56f6815f7f373730d1da9e4147fa58905aedb050d57bb"
+   "size": 97972,
+   "sha256": "a2f79455b9ed0799fecf739febd4eba3d9b8e34d8b66092ce6b2c3f98b887de6"
   },
   {
    "path": "app/updater.py",
-   "size": 8502,
-   "sha256": "a2bc01bd487583a10c4233f392123dea1caf45442f1a37df2a34a0570eaa2dd1"
+   "size": 8536,
+   "sha256": "9aa61222a9d41e8dbac485a40fda3064620f6a5514b08ce2b1b8c107fd76ba25"
   },
   {
    "path": "termux/README-AR.md",
@@ -108,7 +109,7 @@
   {
    "path": "termux/install.sh",
    "size": 1836,
-   "sha256": "4f2c14c646aee4a0ac6d7d99dd49c74bba102b842743522e76eebd23552605ae"
+   "sha256": "f180615991c3c5695bd80a8d55ddde0f6ee787c1c1df262ebb7ecb4afed07a39"
   },
   {
    "path": "termux/job.sh",
@@ -123,8 +124,8 @@
   {
    "path": "ابدأ-من-هنا.md",
    "size": 1206,
-   "sha256": "d8a0caf1ed855a8e295cf452333308ad9fa875fbe438f6e37800e09892be8212"
+   "sha256": "f9eed5897ac4c1d21becf25ad0f36d9b14a05b15c0ea1284ce355f51ca6a69d5"
   }
  ],
- "total_size": 750094
+ "total_size": 751070
 }
