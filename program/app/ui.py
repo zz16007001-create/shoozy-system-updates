@@ -1317,7 +1317,7 @@ def make_handler(conn, db_path=DB_PATH, login_state=None):
                 try: price = float((form.get(f'price_{pid}') or [0])[0] or 0)
                 except Exception: price = 0
                 if price > 0:
-                    try: pick(conn, int(pid), price, target='website'); picked.append(int(pid))
+                    try: pick(conn, int(pid), price); picked.append(int(pid))
                     except ValueError as e: blocked_picks.append(str(e))
             if picked:
                 queue_job(conn, 'download_thumbs', {'item_ids': picked})
