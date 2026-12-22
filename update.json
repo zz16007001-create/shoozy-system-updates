@@ -1,7 +1,7 @@
 {
-  "version": "6.4.1",
+  "version": "6.4.2",
   "changes": [
-    "إصلاح زر خلصت: اختيار الموديلات وتسعيرها بيتسجل صح"
+    "إصلاح ثبات جلسة المتصفح: تحديث الصفحة وإعادة تشغيل البرنامج من غير رابط دخول جديد"
   ],
   "files": [
     {
@@ -22,7 +22,7 @@
     {
       "path": "VERSION",
       "size": 6,
-      "sha256": "54b11ccf3cb1e7809aff739924b32e15d39cc236fcbb79bd596ec817269f3ba9"
+      "sha256": "93b777cb807a6bdcecdf855c118a8f772125caabbbcd7e9333d5ba78feee7363"
     },
     {
       "path": "app/__init__.py",
@@ -86,8 +86,8 @@
     },
     {
       "path": "app/ui.py",
-      "size": 108231,
-      "sha256": "b20671eccffefc87876844423d2a0808c148f1d63e0845199dfb74721e85a3a0"
+      "size": 111441,
+      "sha256": "cabab16903ad5609174f5188d6968dd3c60b305384bbf84420428ae1d77c3875"
     },
     {
       "path": "app/updater.py",
@@ -130,7 +130,7 @@
       "sha256": "95f17be0f62e2aa5d59eeaf2bfc06ddc88efc41760be0cb2af5a64f45ab8bd6f"
     }
   ],
-  "total_size": 802772,
+  "total_size": 805982,
   "signature_alg": "ed25519",
-  "signature": "6a2e6c0ead5ae11672fbef734b00345e5012462e46679ac341a35acc0c05b2eb1b48aa2d44330ea39231a67d81e5c7be155489d93af756416bb7150b5e461a05"
+  "signature": "4b5a8c302f91857135e14212edbbd5d6eec4129cc233042a1519d759646212dba5ca8df1c0e91144ec1e76f0b941375c3a224c0b79e797409156786da721f904"
 }

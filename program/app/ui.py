@@ -66,13 +66,17 @@ def rotate_local_token(db_path):
 # plants an HttpOnly device cookie and kills that code (a fresh code
 # replaces it in the link file, so the shortcut always recovers).
 # After that the normal home-screen shortcut just works, across
-# restarts too: the cookie's hash (never the cookie itself) is kept in
-# data/ui-cookie.txt with a 180-day expiry, and every login rotates
-# the cookie so any older copy stops working. Deleting
-# data/ui-cookie.txt revokes the cookie at once. The login code is a
+# restarts too: cookie hashes (never the cookies themselves) are kept
+# in data/ui-cookie.txt, one line per device/browser session, so a new
+# login (shortcut tap, test, second browser) never kicks out a session
+# that is already working. Using the program slides the expiry
+# forward, so an active session never asks for the link again.
+# Deleting data/ui-cookie.txt revokes every session at once. The
+# login code is a
 # different secret from the write token and never appears in any page.
 COOKIE_NAME = 'shoozy_auth'
-COOKIE_MAX_AGE = 180 * 24 * 3600
+COOKIE_MAX_AGE = 400 * 24 * 3600  # Chrome's hard cap for cookie expiry
+COOKIE_SESSIONS_MAX = 16
 
 class LoginState:
     def __init__(self, db_path, port=8765):
@@ -96,9 +100,36 @@ class LoginState:
             if int(port) != self.port:
                 self.port = int(port); self._new_code()
 
+    def _sessions(self):
+        """Stored sessions as [(hash, expiry)], expired/malformed dropped.
+        Old single-line files parse as one session (backward compatible)."""
+        try:
+            p = self._dir() / 'ui-cookie.txt'
+            if p.is_symlink() or not p.is_file():
+                return []
+            out = []
+            for line in p.read_text().splitlines():
+                parts = line.split()
+                if len(parts) != 2:
+                    continue
+                try: expiry = int(parts[1])
+                except ValueError: continue
+                if expiry >= time.time():
+                    out.append((parts[0], expiry))
+            return out
+        except Exception:
+            return []
+
+    def _save_sessions(self, sessions):
+        sessions = sessions[-COOKIE_SESSIONS_MAX:]
+        _atomic_write_0600(
+            self._dir() / 'ui-cookie.txt',
+            ''.join(f"{h} {e}\n" for h, e in sessions))
+
     def try_login(self, code):
         """Valid one-time code -> fresh device-cookie value (code is
-        consumed and replaced). Anything else -> None."""
+        consumed and replaced). Existing sessions stay valid: logging
+        in again must never log the working browser out. Else None."""
         if not code:
             return None
         digest = hashlib.sha256(str(code).encode()).hexdigest()
@@ -108,25 +139,37 @@ class LoginState:
                 return None
             cookie = secrets.token_urlsafe(32)
             expiry = int(time.time()) + COOKIE_MAX_AGE
-            _atomic_write_0600(
-                self._dir() / 'ui-cookie.txt',
-                f"{hashlib.sha256(cookie.encode()).hexdigest()} {expiry}\n")
+            sessions = self._sessions()
+            sessions.append(
+                (hashlib.sha256(cookie.encode()).hexdigest(), expiry))
+            self._save_sessions(sessions)
             self._new_code()  # consumed code dies; link file gets a fresh one
             return cookie
 
     def cookie_valid(self, cookie):
         if not cookie:
             return False
-        try:
-            p = self._dir() / 'ui-cookie.txt'
-            if p.is_symlink() or not p.is_file():
-                return False
-            parts = p.read_text().split()
-            if len(parts) != 2 or int(parts[1]) < time.time():
-                return False
-            return secrets.compare_digest(
-                hashlib.sha256(str(cookie).encode()).hexdigest(), parts[0])
-        except Exception:
+        digest = hashlib.sha256(str(cookie).encode()).hexdigest()
+        return any(secrets.compare_digest(digest, h)
+                   for h, _e in self._sessions())
+
+    def refresh_cookie(self, cookie):
+        """Slide a valid session's expiry forward (at most once a day).
+        True when the caller should re-send Set-Cookie with a fresh
+        Max-Age, so an actively used session never expires."""
+        if not cookie:
+            return False
+        digest = hashlib.sha256(str(cookie).encode()).hexdigest()
+        with self._lock:
+            sessions = self._sessions()
+            for i, (h, expiry) in enumerate(sessions):
+                if secrets.compare_digest(digest, h):
+                    if expiry - time.time() > COOKIE_MAX_AGE - 86400:
+                        return False  # refreshed within the last day
+                    sessions[i] = (h, int(time.time()) + COOKIE_MAX_AGE)
+                    try: self._save_sessions(sessions)
+                    except Exception: return False
+                    return True
             return False
 
 def make_login_state(db_path, port=8765):
@@ -860,6 +903,7 @@ def make_handler(conn, db_path=DB_PATH, login_state=None):
                     or '\\' in back or any(ord(c) < 32 for c in back)):
                 back = '/'
             self.send_response(303); self._security_headers()
+            self._emit_cookie_refresh()
             self.send_header('Location', back); self.end_headers()
         def _allowed(self, post):
             # Local-only server: refuse foreign Host (DNS rebinding) and cross-site POSTs (CSRF from other web pages)
@@ -881,9 +925,18 @@ def make_handler(conn, db_path=DB_PATH, login_state=None):
         def do_POST(self): self._run(self._do_POST, True)
         def send_html(self, body, code=200):
             data = body.encode(); self.send_response(code)
+            self._emit_cookie_refresh()
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self._security_headers()  # pages carry the token + merchant prices: never cached
             self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+        def _emit_cookie_refresh(self):
+            value = getattr(self, '_cookie_refresh', None)
+            if value:
+                self._cookie_refresh = None
+                self.send_header(
+                    'Set-Cookie',
+                    f'{COOKIE_NAME}={value}; Path=/; HttpOnly; '
+                    f'SameSite=Lax; Max-Age={COOKIE_MAX_AGE}')
         def _authed(self):
             return login_state is None or login_state.cookie_valid(
                 _cookie_from_header(self.headers.get('Cookie', '')))
@@ -911,7 +964,13 @@ def make_handler(conn, db_path=DB_PATH, login_state=None):
                 self.send_header(
                     'Set-Cookie',
                     f'{COOKIE_NAME}={cookie}; Path=/; HttpOnly; '
-                    f'SameSite=Strict; Max-Age={COOKIE_MAX_AGE}')
+                    # Lax, not Strict: the link is opened from Termux /
+                    # another app (cross-site top-level navigation) and
+                    # Chrome may drop a Strict cookie set there, leaving
+                    # the browser sessionless. Lax still withholds the
+                    # cookie from cross-site POSTs; writes also need the
+                    # token + same-origin check.
+                    f'SameSite=Lax; Max-Age={COOKIE_MAX_AGE}')
                 self.send_header('Content-Length', '0'); self.end_headers()
                 return
             if self._authed():
@@ -925,6 +984,15 @@ def make_handler(conn, db_path=DB_PATH, login_state=None):
                 self._do_login(); return
             if not self._authed():
                 self._login_refused(); return
+            # Keep the working session alive indefinitely: slide its
+            # expiry forward on ordinary page loads/refreshes.
+            if login_state is not None:
+                value = _cookie_from_header(self.headers.get('Cookie', ''))
+                try:
+                    if login_state.refresh_cookie(value):
+                        self._cookie_refresh = value
+                except Exception:
+                    pass
             # A foreign web page must not pull thumbs/status cross-site
             # (Sec-Fetch-Site is sent by real browsers; absent = local app).
             if path.startswith(('/thumb/', '/pthumb/')) or path in ('/sync-status', '/manifest.json'):
