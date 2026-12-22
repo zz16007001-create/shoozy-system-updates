@@ -34,7 +34,7 @@ from pathlib import Path
 from app.reliability import ensure_reliability_schema, image_fingerprint, fingerprint_distance, combined_photo_signals, caption_evidence, public_product, audit
 from app.core import (db, get_setting, set_setting, normalize_code, norm, is_original_photo,
                       parse_caption_sizes, parse_details, safe_description, description_problems, dhash_image,
-                      merchant_numbers, caption_colors, plan_size_gap, discount_ambiguity,
+                      merchant_numbers, caption_colors, plan_size_gap, final_price_ambiguity, expand_size_entries,
                       item_block_reason, override_deficiency_block, catalog_product_problems, catalog_by_code,
                       catalog_gold_match, export_archive, source_fingerprint)
 
@@ -117,13 +117,20 @@ ENV_MAP = {"gemini_key": "GEMINI_API_KEY", "openrouter_key": "OPENROUTER_API_KEY
 def secrets_path(db_path):
     return Path(db_path).parent / "secrets.json"
 
-def load_secrets(db_path):
-    data = {}
-    p = secrets_path(db_path)
+def _read_secrets_file(p):
+    """Dict or {}: a corrupt/non-dict secrets.json must never crash every
+    settings path, and a symlinked secrets file is never read through."""
     try:
-        if p.exists(): data = json.loads(p.read_text(encoding="utf-8"))
+        if p.is_file() and not p.is_symlink():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict): return data
     except Exception:
-        data = {}
+        pass
+    return {}
+
+def load_secrets(db_path):
+    p = secrets_path(db_path)
+    data = _read_secrets_file(p)
     out = dict(MODEL_DEFAULTS); out.update({k: "" for k in CHOICE_FIELDS}); out["ai_mode"] = "single"
     out.update({k: v for k, v in data.items() if v})
     for field, legacy in LEGACY_MODEL_DEFAULTS.items():
@@ -136,11 +143,7 @@ def load_secrets(db_path):
 def save_secrets(db_path, values):
     """Merge non-empty values; empty field = keep existing. 0600 file."""
     p = secrets_path(db_path); p.parent.mkdir(parents=True, exist_ok=True)
-    cur = {}
-    try:
-        if p.exists(): cur = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        cur = {}
+    cur = _read_secrets_file(p)
     for field, legacy in LEGACY_MODEL_DEFAULTS.items():
         if cur.get(field) in legacy:
             cur[field] = MODEL_DEFAULTS[field]
@@ -162,9 +165,18 @@ def save_secrets(db_path, values):
                 if value in LEGACY_MODEL_DEFAULTS.get(k, ()):
                     value = MODEL_DEFAULTS[k]
                 cur[k] = value
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
-    os.chmod(tmp, 0o600); tmp.replace(p); os.chmod(p, 0o600)
+    # Fresh mkstemp (0600 from the first byte) + rename: a pre-planted
+    # symlink at secrets.tmp/secrets.json is never followed, so keys can
+    # never be written into another file.
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix="secrets.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(cur, ensure_ascii=False))
+        os.replace(tmp, p); os.chmod(p, 0o600)
+    except Exception:
+        try: os.unlink(tmp)
+        except Exception: pass
+        raise
     return masked_secrets(db_path)
 
 def masked_secrets(db_path):
@@ -286,28 +298,60 @@ REVIEW_SCHEMA = {
     "required":["name","photo_index"]}},
   "issues":{"type":"ARRAY","items":{"type":"STRING"}}},
  "required":["category","name","confidence","photos","colors"]}
+def ai_error_code(exc):
+    """Exact HTTP status when the provider sent one, else None."""
+    return exc.status if isinstance(exc, HttpError) else None
+
 def ai_error_reason(provider_name, exc):
-    """Plain Arabic cause for an AI failure; never just an HTTP number."""
+    """Plain Arabic cause for an AI failure, WITH the exact HTTP code and
+    a short slice of the provider's own error text, so a failure can be
+    diagnosed later instead of guessed at (21 Dec: a 5xx left no trace)."""
     label = PROVIDER_INFO.get(provider_name, {}).get("label", provider_name)
     if isinstance(exc, HttpError):
         body = (exc.body or "").lower()
+        detail = " ".join(str(exc.body or "").split())[:160]
+        suffix = f" (رمز {exc.status}" + (f": {detail}" if detail else "") + ")"
         if ("api key not valid" in body or "api_key_invalid" in body
                 or "invalid api key" in body or exc.status in (401, 403)):
-            return f"{label}: المفتاح غير صالح — اعمل مفتاح جديد ودخله في الإعدادات"
+            return f"{label}: المفتاح غير صالح — اعمل مفتاح جديد ودخله في الإعدادات{suffix}"
         if exc.status == 429 or "quota" in body or "rate limit" in body or "resource_exhausted" in body:
-            return f"{label}: الحد المجاني خلص أو محتاج انتظار — استنى أو استخدم الاحتياطي"
+            return f"{label}: الحد المجاني خلص أو محتاج انتظار — استنى أو استخدم الاحتياطي{suffix}"
         if exc.status == 402 or "insufficient" in body or "balance" in body or "credit" in body:
-            return f"{label}: الرصيد أو الحد المتاح خلص — راجع حسابك عند المزود أو استخدم الاحتياطي"
+            return f"{label}: الرصيد أو الحد المتاح خلص — راجع حسابك عند المزود أو استخدم الاحتياطي{suffix}"
         if exc.status == 404 or "model not found" in body or "not a valid model" in body:
-            return f"{label}: اسم النموذج المكتوب في الإعدادات غير متاح عند المزود — صححه أو اختر نموذج صور متاحًا"
+            return f"{label}: اسم النموذج المكتوب في الإعدادات غير متاح عند المزود — صححه أو اختر نموذج صور متاحًا{suffix}"
         if exc.status == 400:
-            return f"{label}: الخدمة رفضت صيغة الطلب — دي مشكلة في البرنامج أو النموذج، مش في صورك"
+            return f"{label}: الخدمة رفضت صيغة الطلب — دي مشكلة في البرنامج أو النموذج، مش في صورك{suffix}"
         if exc.status >= 500:
-            return f"{label}: الخدمة واقعة مؤقتًا — حاول بعد شوية"
-        return f"{label}: الخدمة رفضت الطلب (رمز {exc.status})"
+            return f"{label}: الخدمة واقعة مؤقتًا — حاول بعد شوية{suffix}"
+        return f"{label}: الخدمة رفضت الطلب{suffix}"
     if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, OSError)):
-        return f"{label}: خطأ شبكة — اتأكد من النت وحاول تاني"
-    return f"{label}: فشل غير متوقع ({type(exc).__name__})"
+        return f"{label}: خطأ شبكة أو مهلة — اتأكد من النت وحاول تاني ({type(exc).__name__}: {str(exc)[:120]})"
+    return f"{label}: فشل غير متوقع ({type(exc).__name__}: {str(exc)[:120]})"
+
+# One immediate retry for a TRANSIENT failure only (5xx / network /
+# timeout): a free provider hiccup must not kill the batch. 429/401/400
+# and corrupt replies are never retried on the same provider — that only
+# wastes quota or repeats the same refusal; the fallback chain takes over.
+AI_RETRY_DELAY = 1.0
+_ai_sleep = time.sleep
+
+def _is_transient(exc):
+    if isinstance(exc, HttpError):
+        return exc.status >= 500
+    return isinstance(exc, (urllib.error.URLError, TimeoutError,
+                            ConnectionError, OSError))
+
+def _call_provider(fn):
+    """Call fn(); on a transient failure wait briefly and retry ONCE.
+    Returns (result, first_error_or_None). Raises the final error."""
+    try:
+        return fn(), None
+    except Exception as first:
+        if not _is_transient(first):
+            raise
+        _ai_sleep(AI_RETRY_DELAY)
+        return fn(), first
 
 class Provider:
     name = "?"
@@ -318,21 +362,52 @@ class Provider:
     def review(self, caption, photo_paths): raise NotImplementedError
     def review_text(self, caption): raise NotImplementedError
     def test_key(self):
+        """Two tiny requests: TEXT and VISION (one small image, same JSON
+        reply shape as real analysis). A text-only success used to print
+        «المفتاح صالح ✓» while the image path was down with 5xx — the
+        exact misleading result of 21 Dec. Each half is reported apart;
+        «valid» now means both halves answered."""
         if not self.available():
             return {"provider": self.name, "label": self.label,
-                    "status": "missing", "message": f"{self.label}: غير مسجل"}
-        try:
-            self._test_request()
-            return {"provider": self.name, "label": self.label,
-                    "status": "valid", "message": f"{self.label}: المفتاح صالح ✓"}
-        except Exception as e:
-            msg = ai_error_reason(self.name, e)
-            status = ("invalid" if "غير صالح" in msg else
-                      "quota" if "الحد المجاني" in msg else
-                      "network" if "خطأ شبكة" in msg else "error")
-            return {"provider": self.name, "label": self.label,
-                    "status": status, "message": msg}
+                    "status": "missing", "text_status": "missing",
+                    "vision_status": "missing",
+                    "message": f"{self.label}: غير مسجل"}
+        parts = {}
+        for kind, fn in (("text", self._test_request),
+                         ("vision", self._test_vision_request)):
+            try:
+                fn(); parts[kind] = ("valid", None)
+            except Exception as e:
+                msg = ai_error_reason(self.name, e)
+                status = ("invalid" if "غير صالح" in msg else
+                          "quota" if "الحد المجاني" in msg else
+                          "network" if "خطأ شبكة" in msg else "error")
+                parts[kind] = (status, msg)
+        text_status, text_msg = parts["text"]
+        vision_status, vision_msg = parts["vision"]
+        if text_status == "valid" and vision_status == "valid":
+            status = "valid"
+            message = (f"{self.label}: المفتاح صالح ✓ — النص والصور ردوا "
+                       f"(طلبان صغيران للاختبار)")
+        elif vision_status != "valid" and text_status == "valid":
+            status = "vision_failed"
+            message = (f"{self.label}: المفتاح شغال للنص، لكن تحليل الصور فشل — "
+                       f"{vision_msg}. يعني المفتاح مش مضمون لشغل الصور دلوقتي")
+        elif text_status != "valid" and vision_status == "valid":
+            status = "text_failed"
+            message = (f"{self.label}: تحليل الصور رد، لكن النص فشل — {text_msg}")
+        else:
+            status = vision_status
+            message = f"{self.label}: النص والصور فشلوا — {vision_msg}"
+        return {"provider": self.name, "label": self.label, "status": status,
+                "text_status": text_status, "vision_status": vision_status,
+                "message": message}
     def _test_request(self): raise NotImplementedError
+    def _test_vision_request(self): raise NotImplementedError
+
+# 8x8 red JPEG for the vision half of the key test (632 bytes).
+_TEST_IMAGE_B64 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAAIAAgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDCooorzj7E/9k=")
 
 class Gemini(Provider):
     name = "gemini"; label = "جيميني"; key_field = "gemini_key"
@@ -342,6 +417,17 @@ class Gemini(Provider):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         http_json(url, {"contents": [{"role": "user", "parts": [{"text": "Reply OK"}]}],
                         "generationConfig": {"maxOutputTokens": 8}},
+                  {"x-goog-api-key": self.s["gemini_key"]}, timeout=30)
+    def _test_vision_request(self):
+        # Same shape as review(): image part + JSON reply mode.
+        model = self.s["gemini_model"]
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        http_json(url, {"contents": [{"role": "user", "parts": [
+                        {"text": "رد بـ JSON فقط: {\"ok\":true}"},
+                        {"inlineData": {"mimeType": "image/jpeg",
+                                        "data": _TEST_IMAGE_B64}}]}],
+                        "generationConfig": {"maxOutputTokens": 16,
+                                             "responseMimeType": "application/json"}},
                   {"x-goog-api-key": self.s["gemini_key"]}, timeout=30)
     def review_text(self, caption):
         model = self.s["gemini_model"]
@@ -376,6 +462,16 @@ class OpenAICompat(Provider):
         http_json(self.base + "/chat/completions",
                   {"model": self.s[self.model_field], "max_tokens": 8,
                    "messages": [{"role": "user", "content": "Reply OK"}]},
+                  {"Authorization": "Bearer " + self.s[self.key_field]}, timeout=30)
+    def _test_vision_request(self):
+        # Same shape as review(): image_url part + response_format JSON.
+        http_json(self.base + "/chat/completions",
+                  {"model": self.s[self.model_field], "max_tokens": 16,
+                   "response_format": {"type": "json_object"},
+                   "messages": [{"role": "user", "content": [
+                       {"type": "text", "text": "رد بـ JSON فقط: {\"ok\":true}"},
+                       {"type": "image_url", "image_url": {
+                           "url": "data:image/jpeg;base64," + _TEST_IMAGE_B64}}]}]},
                   {"Authorization": "Bearer " + self.s[self.key_field]}, timeout=30)
     def review_text(self, caption):
         r = http_json(self.base + "/chat/completions",
@@ -443,7 +539,10 @@ def provider_signature(secrets):
     """Chosen providers + models, so switching provider never silently
     reuses another provider's cached review."""
     if secrets.get("ai_mode") == "layered":
+        # The whole image fallback chain is part of the signature: changing
+        # the backup must not silently reuse another chain's cached review.
         names = [secrets.get("ai_image_provider") or secrets.get("ai_primary"),
+                 secrets.get("ai_backup"),
                  secrets.get("ai_text_provider") or "gemini"]
         return "layered|" + "|".join(
             f"{n}:{secrets.get(PROVIDER_INFO[n]['model_field'])}"
@@ -456,12 +555,17 @@ def test_ai_keys(db_path, overrides=None, only=None):
     Typed-but-unsaved values in overrides are tested without saving."""
     secrets = _secrets_with_overrides(db_path, overrides)
     names = [only] if only in PROVIDER_CLASSES else list(PROVIDER_CLASSES)
-    roles = {secrets.get("ai_primary"): "الأساسي المختار",
-             secrets.get("ai_backup"): "الاحتياطي المختار"}
+    role_parts = {}
+    for field, label in (("ai_primary", "الأساسي المختار"),
+                         ("ai_backup", "الاحتياطي المختار"),
+                         ("ai_image_provider", "مزود الصور في الطبقات"),
+                         ("ai_text_provider", "مزود النص في الطبقات")):
+        if secrets.get(field):
+            role_parts.setdefault(secrets[field], []).append(label)
     out = []
     for name in names:
         r = PROVIDER_CLASSES[name](secrets).test_key()
-        r["role"] = roles.get(name, "مش مختار دلوقتي")
+        r["role"] = " + ".join(role_parts.get(name) or ["مش مختار دلوقتي"])
         r["message"] = f"{r['message']} ({r['role']})"
         out.append(r)
     return out
@@ -585,7 +689,7 @@ def validate_review(review, item, photo_count, photo_paths=None, photo_msg_ids=N
     cat = review.get("category")
     if cat not in CATEGORIES: return None, [f"قسم غير معروف: {cat}"]
     cat_name, subs = CATEGORIES[cat]
-    expected = {"shoes_main":"shoes","shoes_jard":"shoes","shoes_discounts":"shoes","bags":"bags","bags_jard":"bags","bags_discounts":"bags","gold":"gold","gold_jard":"gold","gold_discounts":"gold"}.get(item.get("section") or item.get("category"))
+    expected = {"shoes_main":"shoes","bags":"bags","gold":"gold"}.get(item.get("section") or item.get("category"))
     if expected and cat != expected:
         warnings.append(f"تعارض قسم: قناة الموديل {expected} والذكاء قال {cat} — الاعتماد محجوب لحد ما تصلح القسم في المراجعة")
     ev = caption_evidence(item.get("text") or "")
@@ -602,7 +706,7 @@ def validate_review(review, item, photo_count, photo_paths=None, photo_msg_ids=N
     if multi_price:
         warnings.append("فيه أكثر من سعر/نطاق سعر (حزمة أو طقم وقطعة أو دستة وقطعة) — الاعتماد محجوب لحد ما تأكد السعر الصح في «عدل»")
     for reason in parsed.get("extraction_reasons") or []:
-        if reason in ("uniform_price_review", "code_disagreement", "multiple_discount_prices", "multiple_prices"):
+        if reason in ("code_disagreement", "multiple_final_prices", "multiple_prices"):
             warnings.append("التباس كابشن للمراجعة: " + str(reason))
     if photo_count > 12:
         warnings.append(f"المنشور فيه {photo_count} صورة؛ الذكاء شاف أول 12 بس — راجع الباقي بنفسك")
@@ -660,7 +764,7 @@ def validate_review(review, item, photo_count, photo_paths=None, photo_msg_ids=N
         why=str(review.get("mismatch_reason") or "السبب مش مكتوب")[:140]
         warnings.append(f"الذكاء شاكك إن الصور مش بتاعة المنشور ده: {why}")
     ai_sizes=[]
-    for x in review.get("sizes") or []:
+    for x in expand_size_entries(review.get("sizes") or []):
         x=norm(str(x)).strip().replace(",",".").replace("٫",".").replace("،",".")
         if re.fullmatch(r"(?:3[0-9]|4[0-5])(?:\.5)?",x) and x not in ai_sizes: ai_sizes.append(x)
     ai_sizes.sort(key=float)
@@ -670,23 +774,40 @@ def validate_review(review, item, photo_count, photo_paths=None, photo_msg_ids=N
     if not caption_sizes and item.get("sizes") and "x" not in str(item["sizes"]):
         cap=parse_caption_sizes("مقاس "+str(item["sizes"]).replace(",", " "))
         caption_sizes=cap["sizes"]
-    sizes=caption_sizes or ai_sizes
+    # Written general range (22 Dec 2026): main channels link the expanded
+    # range to every colour; explicit partial colour lists (a main
+    # caption contradicting itself) are never expanded by the
+    # nominal range — the general field is their union and approval stays
+    # gated until the owner edits/confirms in «عدل».
+    size_range=parsed.get("size_range") or None
+    size_range_conflict=bool(parsed.get("size_range_conflict"))
+    _section=item.get("section") or item.get("category")
+    is_main_section=_section in (None,"shoes_main","shoes")
+    if size_range_conflict and parsed.get("sizes"):
+        sizes=[x for x in str(parsed["sizes"]).split(",") if x]
+    else:
+        sizes=caption_sizes or ai_sizes
     if cat=="shoes":
-        if caption_sizes and ai_sizes and set(ai_sizes)!=set(caption_sizes):
+        if caption_sizes and ai_sizes and set(ai_sizes)!=set(caption_sizes) and not size_range_conflict:
             warnings.append(f"مقاسات الذكاء ({' '.join(ai_sizes)}) مختلفة عن كلام التاجر ({' '.join(caption_sizes)}) — اتاخدت مقاسات التاجر")
         elif not caption_sizes and ai_sizes:
             warnings.append("المقاسات مش مكتوبة بوضوح عند التاجر — راجعها")
         elif not sizes:
             warnings.append("المقاسات مش واضحة — اكتبها في المراجعة")
+    if size_range_conflict:
+        warnings.append("تعارض مقاسات صريح: الكابشن فيه نطاق عام وقوائم ألوان بمقاسات جزئية — القوائم الجزئية ما اتوسعتش بالنطاق، والاعتماد محجوب لحد ما تراجع مقاسات كل لون في «عدل» وتحفظ")
     by_color={}
-    for raw,vals in (cap.get("by_color") or {}).items():
-        name=normalize_color(raw)
-        if name: by_color.setdefault(name,set()).update(vals)
+    if not size_range:
+        for raw,vals in (cap.get("by_color") or {}).items():
+            name=normalize_color(raw)
+            if name: by_color.setdefault(name,set()).update(vals)
     for raw,vals in (parsed.get("color_sizes") or {}).items():
         name=normalize_color(raw)
-        if name: by_color[name]={str(x) for x in vals}  # structured strong layer wins per colour
+        if name: by_color[name]={str(x) for x in vals}  # structured layer wins per colour
     by_color={k:sorted(v,key=float) for k,v in by_color.items()}
-    general_sizes_unlinked = bool(cat=="shoes" and sizes and not by_color and (parsed.get("written_colors") or cap_cols))
+    general_sizes_unlinked = bool(cat=="shoes" and sizes and not by_color
+                                  and (parsed.get("written_colors") or cap_cols)
+                                  and not (is_main_section and size_range and not size_range_conflict))
     if general_sizes_unlinked:
         warnings.append("المقاسات عامة وغير مربوطة بلون في كلام التاجر — راجع مقاسات كل لون في «عدل» قبل الاعتماد")
     hashes=_photo_hashes(photo_paths); avg_colors=_avg_colors(photo_paths)
@@ -755,7 +876,9 @@ def validate_review(review, item, photo_count, photo_paths=None, photo_msg_ids=N
             if duplicate: continue
             used_photos.add(idx); used_colors[name]=idx
             colors.append({"name":name,"photo_index":idx,"photo_indexes":[idx],
-                           "sizes":by_color.get(name) or (sizes if cat=="shoes" else [])})
+                           # Conflict: a colour with no explicit list gets
+                           # NO sizes — never silently expanded by the range.
+                           "sizes":by_color.get(name) or ([] if size_range_conflict else sizes if cat=="shoes" else [])})
         if not colors:
             # Keep a reviewable placeholder from the first photo; approval
             # is blocked until the user fixes/removes it in edit mode.
@@ -773,6 +896,12 @@ def validate_review(review, item, photo_count, photo_paths=None, photo_msg_ids=N
         else:
             fams=[color_family(x) for x in got if color_family(x) is not None]
             if len(fams)!=len(set(fams)): warnings.append("في لونين من نفس العيلة (زي بني وجملي) والتاجر مكتبش ألوان — اتأكد إنهم مش نفس اللون")
+    if cat=="shoes":
+        # sizes_by_color mirrors the final plan colours (written or from
+        # the AI/review), each with its expanded sizes.
+        for c in colors:
+            if c.get("name") and c.get("sizes"):
+                by_color[c["name"]]=list(c["sizes"])
     name=re.sub(r"\s+"," ",str(review.get("name") or "")).strip()[:80]
     # Strip any price-looking tail the AI may have put in the name.
     name=re.sub(r"\b(price|السعر|سعر)\b.*$","",name,flags=re.I).strip()
@@ -814,8 +943,9 @@ def validate_review(review, item, photo_count, photo_paths=None, photo_msg_ids=N
     if cat=="shoes":
         gap=plan_size_gap(item.get("text") or "",list(sizes)+[x for v in by_color.values() for x in v])
         if gap: warnings.append("مقاسات مكتوبة عند التاجر ومش في الخطة: "+" ".join(map(str,gap)))
-    amb=discount_ambiguity(item.get("text") or "")
+    amb=final_price_ambiguity(item.get("text") or "")
     if amb: warnings.append(amb)
+    combined_photos=sorted(i for i,ph in photos.items() if ph.get("kind")=="combined")
     chosen_combined=[]; visual_combined=[]
     for c in colors:
         for idx in (c.get("photo_indexes") or []):
@@ -838,12 +968,12 @@ def validate_review(review, item, photo_count, photo_paths=None, photo_msg_ids=N
             "name":name,"sizes":sizes if cat=="shoes" else [],
             "sizes_by_color":by_color,"colors":colors,"confidence":conf,
             "description":desc,"warnings":warnings,
-            "general_sizes_unlinked":general_sizes_unlinked,"merchant_price":parsed.get("price"),"price_scope":parsed.get("price_scope"),"multi_price_review":multi_price,"extraction_status":parsed.get("extraction_status"),"extraction_reasons":parsed.get("extraction_reasons") or [],
+            "general_sizes_unlinked":general_sizes_unlinked,"size_range":size_range,"size_range_conflict":size_range_conflict,"merchant_price":parsed.get("price"),"price_scope":parsed.get("price_scope"),"multi_price_review":multi_price,"extraction_status":parsed.get("extraction_status"),"extraction_reasons":parsed.get("extraction_reasons") or [],
             "photo_msg_ids":list(photo_msg_ids) if photo_msg_ids else None,
             "photo_mismatch":review.get("photos_match_post") is False,
             "subcategory_unapproved":subcategory_unapproved,
             "photo_selection_required":photo_selection_required,
-            "photo_count_total":photo_count,
+            "photo_count_total":photo_count,"combined_photos":combined_photos,
             "photo_report":report}, warnings
 
 def fingerprint(item, plan, price):
@@ -1001,27 +1131,41 @@ class Site:
             im = im.convert("RGB"); im.thumbnail((400, 400))
             buf = io.BytesIO(); im.save(buf, "JPEG", quality=72); return buf.getvalue()
 
-    def _verify_upload(self, pid, price, color_rows, size_rows):
-        """Read the product back from the site and compare with what we meant to send:
-        price, every colour (name + image count) and every size of every colour.
-        Anything missing/extra = rollback (the caller deletes the product) instead of a half product."""
+    def _verify_upload(self, pid, price, color_rows, size_rows, expected=None,
+                       expect_visible=True):
+        """Read the product back (admin) and compare EVERYTHING we meant to
+        send: name, code, description, category, subcategory, price,
+        visibility, every colour with its exact ordered image links, and
+        every size. Any mismatch raises; the caller keeps the product
+        hidden for a correcting retry instead of showing a wrong product."""
         h = self.headers(auth=True)
-        prod = self._json(f"{self.base}/rest/v1/products?id=eq.{pid}&select=id,price,name,description,visible", headers=h)
-        if not isinstance(prod, list) or not prod: raise RuntimeError("التحقق: المنتج مش ظاهر على الموقع")
-        if abs(float(prod[0].get("price") or 0) - float(price)) > 0.01:
+        prod = self._json(f"{self.base}/rest/v1/products?id=eq.{pid}&select=id,price,name,code,description,visible,category_id,subcategory_id", headers=h)
+        if not isinstance(prod, list) or not prod: raise RuntimeError("التحقق: المنتج مش موجود على الموقع")
+        got_p = prod[0]
+        if abs(float(got_p.get("price") or 0) - float(price)) > 0.01:
             raise RuntimeError("التحقق: السعر على الموقع مختلف عن اللي اتحدد")
-        if prod[0].get("visible") is False:
-            raise RuntimeError("التحقق: المنتج موجود لكنه مخفي")
+        if bool(got_p.get("visible")) is not bool(expect_visible):
+            raise RuntimeError("التحقق: حالة ظهور المنتج على الموقع مختلفة عن المطلوب")
+        if expected:
+            for field, label in (("name", "اسم المنتج"), ("description", "وصف المنتج"),
+                                 ("category_id", "قسم المنتج"),
+                                 ("subcategory_id", "نوع المنتج")):
+                if (got_p.get(field) or None) != (expected.get(field) or None):
+                    raise RuntimeError(f"التحقق: {label} على الموقع مختلف عن الخطة المعتمدة")
+            if normalize_code(got_p.get("code")) != normalize_code(expected.get("code")):
+                raise RuntimeError("التحقق: كود المنتج على الموقع مختلف عن كود الموديل")
         cols = self._json(f"{self.base}/rest/v1/product_colors?product_id=eq.{pid}&select=id,name,images", headers=h)
         if not isinstance(cols, list): raise RuntimeError("التحقق: مقدرتش أقرا الألوان من الموقع")
         got = {c["id"]: c for c in cols}
         for want in color_rows:
             g = got.get(want["id"])
             if not g: raise RuntimeError(f"التحقق: اللون {want['name']} مش موجود على الموقع")
-            if len(g.get("images") or []) != len(want["images"]):
-                raise RuntimeError(f"التحقق: صور اللون {want['name']} ناقصة")
             if (g.get("name") or None) != (want.get("name") or None):
                 raise RuntimeError(f"التحقق: اسم اللون على الموقع مختلف ({g.get('name')})")
+            # Exact ordered links: a swapped/other colour's photos must fail,
+            # not just a wrong count.
+            if (g.get("images") or []) != (want.get("images") or []):
+                raise RuntimeError(f"التحقق: صور اللون {want['name']} على الموقع مش هي صور اللون ده")
         if len(got) != len(color_rows): raise RuntimeError("التحقق: عدد الألوان على الموقع غلط")
         ids = ",".join(c["id"] for c in color_rows)
         szs = self._json(f"{self.base}/rest/v1/product_sizes?color_id=in.({ids})&select=color_id,size,status", headers=h)
@@ -1033,6 +1177,15 @@ class Site:
         if have != want_s:
             raise RuntimeError(f"التحقق: المقاسات على الموقع مش زي المطلوب (ناقص {len(want_s - have)} وزيادة {len(have - want_s)})")
 
+    def _hide_own(self, pid):
+        """Best-effort hide of a product this upload created/completed."""
+        try:
+            self._json(f"{self.base}/rest/v1/products?id=eq.{pid}",
+                       {"visible": False}, self.headers(auth=True), method="PATCH")
+            return True
+        except Exception:
+            return False
+
     def upload_product(self, item, plan, price, photo_paths, fp):
         """photo_paths: original channel photos in review order.
 
@@ -1043,9 +1196,13 @@ class Site:
         """
         if not photo_paths or any(not is_original_photo(f) for f in photo_paths):
             raise RuntimeError("صورة أصلية ناقصة — المصغرة ممنوعة على الموقع")
-        desc=(plan.get("description") or safe_description(
+        # Generated description, regenerated from approved fields so sizes
+        # are always the expanded list (never a stored compact range).
+        _dims=item.get("sizes") if item.get("sizes") and "x" in str(item["sizes"]) else None
+        desc=safe_description(
             plan.get("category_name"),plan.get("subcategory"),
-            [c.get("name") for c in plan.get("colors",[])],plan.get("sizes") or []))
+            [c.get("name") for c in plan.get("colors",[])],
+            expand_size_entries(plan.get("sizes") or []),_dims)
         mp=[item.get("price"),item.get("price_shop"),plan.get("merchant_price")]
         gate=description_problems(desc,mp,item.get("text"),item.get("code"))
         gate+=description_problems(plan.get("name") or "",mp,item.get("text"),item.get("code"))
@@ -1064,12 +1221,12 @@ class Site:
             if not sub: raise RuntimeError(f"نوع {plan['subcategory']} مش موجود على الموقع")
             sub_id = sub["id"]
         pid = deterministic_id(fp)
-        # already there? (retry after an unknown outcome)
-        existing = self._json(f"{self.base}/rest/v1/products?id=eq.{pid}&select=id",
-                              headers=self.headers())
-        if existing:
-            existing = self._json(f"{self.base}/rest/v1/products?id=eq.{pid}&select=id,code,price,name,description,visible,category_id,subcategory_id",
-                                  headers=self.headers(auth=True))
+        # Already there? (retry after an unknown outcome.) Admin headers from
+        # the FIRST check: an anon read cannot see a hidden product, and
+        # treating it as new made the insert conflict and the old rollback
+        # DELETE the pre-existing product.
+        existing = self._json(f"{self.base}/rest/v1/products?id=eq.{pid}&select=id,code,price,name,description,visible,category_id,subcategory_id",
+                              headers=self.headers(auth=True))
         now = datetime.now(timezone.utc).isoformat()
         # upload images first; orphan files are harmless, a product
         # without images is not
@@ -1101,23 +1258,24 @@ class Site:
                                "images": images, "sort": ci})
         size_rows_expected = []
         for ci2, color in enumerate(color_rows):
-            sizes = (plan["colors"][ci2].get("sizes") or plan["sizes"] or [None])
+            sizes = (expand_size_entries(plan["colors"][ci2].get("sizes") or [])
+                     or expand_size_entries(plan.get("sizes") or []) or [None])
             for si, sz in enumerate(sizes):
                 size_rows_expected.append({"id": deterministic_id(fp, f":s{color['sort']}-{si}"),
                                   "color_id": color["id"], "size": sz,
                                   "status": "available", "sold_at": None})
+        expected = {"name": plan["name"], "code": item.get("code"),
+                    "description": desc, "category_id": parent["id"],
+                    "subcategory_id": sub_id}
         if existing:
             # Same deterministic id = this item's own earlier attempt (e.g.
-            # the program was killed after creating the product/colours).
-            # A complete one is a duplicate; an incomplete one is COMPLETED
-            # in place on retry — never a second copy, never a dead-end
-            # «إصلاح مطلوب», and never deleted/hidden by the retry.
+            # killed mid-upload) or a pre-existing product. Rules that keep
+            # both safe: never DELETE here; extra rows the plan does not
+            # know -> touch nothing; a VISIBLE product whose fields differ
+            # from the approved plan -> touch nothing (it may be selling);
+            # a hidden/incomplete own attempt is completed in place while
+            # hidden and shown only after full verification.
             ex = existing[0]
-            if item.get("code") and ex.get("code") and \
-                    normalize_code(ex["code"]) != normalize_code(item["code"]):
-                raise RuntimeError("إصلاح مطلوب: المنتج الموجود بنفس المعرف الداخلي كوده "
-                                   f"({ex.get('code')}) مختلف عن كود الموديل — ما اتلمسش؛ "
-                                   "راجعه من إدارة الموقع وما تحذفش حاجة من غير ما تتأكد")
             h = self.headers(auth=True)
             got_cols = self._json(f"{self.base}/rest/v1/product_colors?product_id=eq.{pid}&select=id,name,images", headers=h)
             got_cols = got_cols if isinstance(got_cols, list) else []
@@ -1128,83 +1286,104 @@ class Site:
             got_szs = got_szs if isinstance(got_szs, list) else []
             have_szs = {(r.get("color_id"), r.get("size")) for r in got_szs}
             want_szs = {(r["color_id"], r.get("size")) for r in size_rows_expected}
-            images_ok = all(
-                len(next((c.get("images") or [] for c in got_cols if c.get("id") == w["id"]), [])) >= len(w["images"])
-                for w in color_rows if w["id"] in got_col_ids)
-            extra = bool(got_col_ids - want_col_ids) or bool(have_szs - want_szs)
-            incomplete = (ex.get("visible") is False or not want_col_ids <= got_col_ids
-                          or not images_ok or not want_szs <= have_szs
-                          or not str(ex.get("name") or "").strip()
-                          or not (ex.get("price") or 0))
-            if extra and not incomplete:
-                # Structurally complete but carries rows the plan does not
-                # know (manual edits?): touch nothing, say so safely.
+            # Sizes of foreign colours are extra too.
+            foreign = [c["id"] for c in got_cols if c.get("id") not in want_col_ids]
+            extra = bool(foreign) or bool(have_szs - want_szs)
+            if extra:
                 raise RuntimeError("إصلاح مطلوب: المنتج الموجود فيه ألوان/مقاسات زيادة عن الخطة "
                                    "المعتمدة — ما اتلمسش وما اتحذفش؛ راجعه من إدارة الموقع "
                                    "وما تحذفش حاجة من غير ما تتأكد")
-            if not incomplete:
-                self._verify_upload(pid, price, color_rows, size_rows_expected)
-                if (ex.get("name") or "") != plan["name"] or (ex.get("description") or "") != desc:
-                    raise RuntimeError("إصلاح مطلوب: المنتج الموجود كامل لكن اسمه/وصفه مختلف عن "
-                                       "الخطة المعتمدة — ما اتلمسش؛ راجعه من إدارة الموقع "
-                                       "وما تحذفش حاجة من غير ما تتأكد")
+            got_by_id = {c.get("id"): c for c in got_cols}
+            structure_ok = (
+                want_col_ids <= got_col_ids and want_szs <= have_szs
+                and all((got_by_id[w["id"]].get("images") or []) == w["images"]
+                        and (got_by_id[w["id"]].get("name") or None) == (w.get("name") or None)
+                        for w in color_rows if w["id"] in got_by_id)
+                and all(r.get("status") == "available" for r in got_szs))
+            fields_ok = (
+                (ex.get("name") or None) == expected["name"]
+                and (ex.get("description") or None) == expected["description"]
+                and (ex.get("category_id") or None) == expected["category_id"]
+                and (ex.get("subcategory_id") or None) == expected["subcategory_id"]
+                and abs(float(ex.get("price") or 0) - float(price)) <= 0.01)
+            code_ok = normalize_code(ex.get("code")) == normalize_code(expected["code"])
+            if not code_ok and not (not ex.get("visible") and structure_ok and fields_ok):
+                # A hidden own attempt whose every other field/photo matches
+                # the plan exactly may have its code corrected in place;
+                # anything else with a foreign code is never touched.
+                raise RuntimeError("إصلاح مطلوب: المنتج الموجود بنفس المعرف الداخلي كوده "
+                                   f"({ex.get('code')}) مختلف عن كود الموديل — ما اتلمسش؛ "
+                                   "راجعه من إدارة الموقع وما تحذفش حاجة من غير ما تتأكد")
+            fields_ok = fields_ok and code_ok
+            if ex.get("visible") and structure_ok and fields_ok:
+                self._verify_upload(pid, price, color_rows, size_rows_expected,
+                                    expected=expected, expect_visible=True)
                 return pid, f"{SITE}/#/p/{pid}", True
-            # Complete the missing parts in place (idempotent upserts, so a
-            # kill during THIS retry is completed by the next one too).
+            if ex.get("visible") and not fields_ok:
+                raise RuntimeError("إصلاح مطلوب: المنتج الموجود ظاهر لكن بياناته مختلفة عن "
+                                   "الخطة المعتمدة — ما اتلمسش وما اتحذفش؛ راجعه من إدارة "
+                                   "الموقع وما تحذفش حاجة من غير ما تتأكد")
+            # Hidden own attempt, or visible-but-incomplete with matching
+            # fields: complete while HIDDEN, verify, then show last.
             try:
                 self._json(f"{self.base}/rest/v1/products?id=eq.{pid}",
-                           {"name": plan["name"], "code": item.get("code"),
-                            "category_id": parent["id"], "subcategory_id": sub_id,
-                            "description": desc, "price": price, "visible": True},
+                           {**expected, "price": price, "visible": False},
                            h, method="PATCH")
                 upsert = {**h, "Prefer": "resolution=merge-duplicates,return=minimal"}
                 self._json(f"{self.base}/rest/v1/product_colors", color_rows, upsert)
                 self._json(f"{self.base}/rest/v1/product_sizes", size_rows_expected, upsert)
-                self._verify_upload(pid, price, color_rows, size_rows_expected)
+                self._verify_upload(pid, price, color_rows, size_rows_expected,
+                                    expected=expected, expect_visible=False)
+                self._json(f"{self.base}/rest/v1/products?id=eq.{pid}",
+                           {"visible": True}, h, method="PATCH")
+                self._verify_upload(pid, price, color_rows, size_rows_expected,
+                                    expected=expected, expect_visible=True)
             except Exception as e:
+                hidden = self._hide_own(pid)
                 raise RuntimeError(f"إصلاح مطلوب: حاولت أكمل المنتج الناقص في مكانه ولسه ما كملش ({e}) — "
-                                   "ما اتحذفش وما اتخفاش، وأعد المحاولة هتكمل من نفس النقطة؛ "
-                                   "راجع رابط المنتج وما تحذفش حاجة من غير ما تتأكد")
+                                   + ("المنتج مخفي عن العملاء وما اتحذفش، وأعد المحاولة هتكمل من نفس النقطة"
+                                      if hidden else
+                                      "وفشل إخفاؤه كمان — راجع الموقع فورًا")
+                                   + "؛ راجع رابط المنتج وما تحذفش حاجة من غير ما تتأكد")
             return pid, f"{SITE}/#/p/{pid}", True
+        # New product: created HIDDEN, colours/sizes written and fully
+        # verified, shown as the very last write. A kill anywhere before
+        # that leaves nothing visible-incomplete; a retry completes the
+        # same deterministic id in place. Nothing here ever DELETEs: a
+        # failed/lost insert response may mean a pre-existing or just-
+        # created product, and deleting by id destroyed exactly that.
         product = {"id": pid, "name": plan["name"], "code": item.get("code"),
                    "category_id": parent["id"], "subcategory_id": sub_id,
                    "description": desc, "price": price, "old_price": None,
-                   "visible": True, "featured": False, "is_permanent": False,
+                   "visible": False, "featured": False, "is_permanent": False,
                    "listed_at": now, "created_at": now}
         try:
             self._json(f"{self.base}/rest/v1/products", product,
                        {**self.headers(auth=True), "Prefer": "return=minimal"})
+        except Exception as e:
+            raise RuntimeError(f"إصلاح مطلوب: إنشاء المنتج ما تأكدش ({e}) — ما اتحذفش حاجة؛ "
+                               "أعد المحاولة وهتلاقي الموجود وتكمله في مكانه من غير نسخة تانية")
+        try:
             self._json(f"{self.base}/rest/v1/product_colors", color_rows,
                        {**self.headers(auth=True), "Prefer": "return=minimal"})
-            size_rows = []
-            for ci2, color in enumerate(color_rows):
-                sizes = (plan["colors"][ci2].get("sizes") or plan["sizes"] or [None])
-                for si, sz in enumerate(sizes):
-                    size_rows.append({"id": deterministic_id(fp, f":s{color['sort']}-{si}"),
-                                      "color_id": color["id"], "size": sz,
-                                      "status": "available", "sold_at": None})
-            self._json(f"{self.base}/rest/v1/product_sizes", size_rows,
+            self._json(f"{self.base}/rest/v1/product_sizes", size_rows_expected,
                        {**self.headers(auth=True), "Prefer": "return=minimal"})
-            self._verify_upload(pid, price, color_rows, size_rows)
-        except Exception:
-            # roll back: never leave a half product on the site
-            try:
-                self._json(f"{self.base}/rest/v1/products?id=eq.{pid}", None,
-                           self.headers(auth=True), method="DELETE")
-            except Exception as del_err:
-                try:
-                    self._json(f"{self.base}/rest/v1/products?id=eq.{pid}",
-                               {"visible": False}, self.headers(auth=True), method="PATCH")
-                    raise RuntimeError(f"إصلاح مطلوب: منتج ناقص اتخفى بعد فشل حذفه ({del_err})")
-                except RuntimeError:
-                    raise
-                except Exception:
-                    raise RuntimeError("إصلاح عاجل: منتج ناقص ظاهر وفشل حذفه وإخفاؤه — راجع الموقع فورًا")
-            raise
-        # verify it is really live with colours
+            self._verify_upload(pid, price, color_rows, size_rows_expected,
+                                expected=expected, expect_visible=False)
+            self._json(f"{self.base}/rest/v1/products?id=eq.{pid}",
+                       {"visible": True}, self.headers(auth=True), method="PATCH")
+            self._verify_upload(pid, price, color_rows, size_rows_expected,
+                                expected=expected, expect_visible=True)
+        except Exception as e:
+            hidden = self._hide_own(pid)
+            raise RuntimeError(f"إصلاح مطلوب: المنتج اتسجل لكن ما كملش ({e}) — "
+                               + ("هو مخفي عن العملاء وما اتحذفش، وأعد المحاولة هتكمله في مكانه"
+                                  if hidden else "وفشل إخفاؤه — راجع الموقع فورًا")
+                               + " من غير نسخة تانية")
+        # verify a visitor really sees it
         got = self._json(f"{self.base}/rest/v1/products?id=eq.{pid}&select=id,price",
                          headers=self.headers())
-        if not got: raise RuntimeError("المنتج اترفع بس مش ظاهر في التحقق")
+        if not got: raise RuntimeError("المنتج اترفع بس مش ظاهر للزائر في التحقق — أعد المحاولة")
         return pid, f"{SITE}/#/p/{pid}", False
 
     def import_archive(self, zip_path, entries=None):
@@ -1396,6 +1575,34 @@ def unconfirmed_colors(plan):
             if not normalize_color(c.get("name"))
             or normalize_color(c.get("name")) == "لون غير مؤكد"]
 
+def _chosen_photo_indexes(plan):
+    out=set()
+    for c in (plan or {}).get("colors") or []:
+        for x in (c.get("photo_indexes") or ([c["photo_index"]] if c.get("photo_index") else [])):
+            try: out.add(int(x))
+            except Exception: pass
+    return out
+
+def combined_photo_indexes(plan):
+    """Explicit combined-photo state. Legacy plans (no field) are inferred
+    from the photo report / stored warning; None = unknown but warned."""
+    plan = plan or {}
+    if isinstance(plan.get("combined_photos"), list):
+        out=set()
+        for x in plan["combined_photos"]:
+            try: out.add(int(x))
+            except Exception: pass
+        return out
+    out={int(r["index"]) for r in plan.get("photo_report") or []
+         if r.get("index") and "مجمعة" in str(r.get("status") or "")}
+    warned=False
+    for w in plan.get("warnings") or []:
+        if "مجمعة معلنة" in str(w):
+            warned=True
+            out.update(int(x) for x in re.findall(r"\d+", str(w).split("—")[0]))
+    if out: return out
+    return None if warned else set()
+
 def review_warnings(plan, error="", status=""):
     """Warnings shown in review, derived live from the plan itself.
 
@@ -1404,7 +1611,27 @@ def review_warnings(plan, error="", status=""):
     draft must still show its Arabic reason and that approval is
     blocked, never appear silently."""
     plan = plan or {}
-    out = [str(w) for w in plan.get("warnings") or [] if str(w).strip()]
+    # Stored warnings are a cache, never the truth: drop any the live
+    # state contradicts (confirmed colours / manual draft / combined /
+    # unused), so a resolved block never keeps showing «الاعتماد محجوب».
+    _combined = combined_photo_indexes(plan)
+    _chosen_combined = sorted(_combined & _chosen_photo_indexes(plan)) if _combined else []
+    _unused = [r.get("index") for r in plan.get("photo_report") or []
+               if r.get("status") == "مش مستخدمة"]
+    def _stale(w):
+        w = str(w)
+        if not unconfirmed_colors(plan) and ("الألوان لسه غير مؤكدة" in w
+                or "ما أكدش لون الصورة" in w): return True
+        if plan.get("manual_confirmed") and "مسودة يدوية" in w: return True
+        if _combined is not None and not _chosen_combined and "مجمعة معلنة" in w: return True
+        if not _unused and "صور غير مستخدمة" in w: return True
+        return False
+    out = [str(w) for w in plan.get("warnings") or [] if str(w).strip() and not _stale(w)]
+    if _chosen_combined and not any("مجمعة معلنة" in w for w in out):
+        out.insert(0, "صور مجمعة معلنة ومختارة: " + "، ".join(map(str, _chosen_combined))
+                   + " — صح محجوبة لحد ما تشيلها في «عدل»")
+    if _unused and not any("صور غير مستخدمة" in w for w in out):
+        out.append("صور غير مستخدمة بلا سبب مؤكد: " + "، ".join(map(str, _unused)))
     if not out and error and status != "skipped":
         out = [str(error)]
     reason = str(plan.get("ai_failure_reason") or "").strip()
@@ -1461,6 +1688,8 @@ def _final_plan_problems(conn,item_id,plan,price):
         problems.append(f"كود الموديل بيختلف عن موجود على الموقع ({_zv.get('existing_code')}) بصفر بادئ بس — قارن الصور بنفسك وعلّم التأكيد في «عدل» لو مختلف فعلًا، أو سيبه")
     photo_count=conn.execute("SELECT count(*) FROM photos WHERE item_id=?",(item_id,)).fetchone()[0]
     _row=conn.execute("SELECT text,price,code,photo_count,section,status,block_reason,duplicate_of_msg_id,grouping_warning FROM items WHERE id=?",(item_id,)).fetchone()
+    if _row and _row["section"] not in (None,"shoes_main","bags","gold"):
+        problems.append("البند ده من قسم قديم مش شغال في البرنامج دلوقتي — الاعتماد والرفع محجوبين، وبياناته محفوظة زي ما هي")
     if _row:
         _block=override_deficiency_block(_row["block_reason"] or item_block_reason(_row["text"],_row["photo_count"],_row["section"],_row["price"],_row["code"],_row["duplicate_of_msg_id"]),_row["grouping_warning"])
         if _row["status"] in ("alert","ignored") or _block:
@@ -1475,6 +1704,8 @@ def _final_plan_problems(conn,item_id,plan,price):
         problems.append("اختلاف أو عدم تأكد بين طبقة النص وطبقة الصور — راجع العلامات في «عدل» وعلّم التأكيد بنفسك قبل الاعتماد، مفيش اعتماد ساكت")
     if plan.get("multi_price_review") and not plan.get("ack_multi_price"):
         problems.append("أسعار متعددة/حزمة/نطاق سعر — أكد السعر الصح في «عدل» واحفظ قبل الاعتماد")
+    if plan.get("size_range_conflict") and not plan.get("ack_size_range_conflict"):
+        problems.append("تعارض مقاسات صريح: نطاق عام وقوائم ألوان جزئية — راجع مقاسات كل لون في «عدل» واحفظ قبل الاعتماد، القوائم الجزئية مش هتتوسع بالنطاق صامتًا")
     if plan.get("gold_catalog_match") and not plan.get("ack_gold_match"):
         problems.append("دهب بلا كود: صوره شبه/غير مؤكدة قصاد منتج موجود على الموقع — قارن الصور بنفسك وعلّم التأكيد في «عدل» واحفظ، أو سيبه")
     if plan.get("grouping_warning") and not plan.get("ack_grouping"):
@@ -1526,8 +1757,16 @@ def _final_plan_problems(conn,item_id,plan,price):
     for rep in plan.get("photo_report") or []:
         if rep.get("status")=="مش مستخدمة":
             problems.append(f"صورة {rep.get('index')} غير مستخدمة بلا سبب — راجعها أو استبعدها بقرار صريح")
+    if cat not in ("gold","watches"):
+        _combined = combined_photo_indexes(plan)
+        if _combined is None:
+            problems.append("صور مجمعة معلنة ومختارة — صح محجوبة لحد ما تشيلها في «عدل» أو تعيد التحليل")
+        elif _combined & _chosen_photo_indexes(plan):
+            problems.append("صور مجمعة معلنة ومختارة: "
+                + "، ".join(map(str, sorted(_combined & _chosen_photo_indexes(plan))))
+                + " — صح محجوبة لحد ما تشيلها في «عدل»")
     for w in plan.get("warnings") or []:
-        if any(k in str(w) for k in ("مجمعة معلنة ومختارة","صور مجمعة معلنة","تعارض قسم","غموض كابشن","صور غير مستخدمة")):
+        if any(k in str(w) for k in ("تعارض قسم","غموض كابشن")):
             problems.append(str(w))
     if plan.get("approved_price") is not None and abs(float(plan["approved_price"])-float(price))>0.01:
         problems.append("السعر اتغير بعد الاعتماد — لازم مراجعة واعتماد من جديد")
@@ -1550,7 +1789,24 @@ def save_review_edit(conn,item_id,plan,price):
         conn.execute("UPDATE picks SET website_price=? WHERE item_id=?",(float(price),item_id))
     plan=dict(plan or {})
     plan["category_name"]=CATEGORIES.get(plan.get("category"),(plan.get("category_name"),))[0]
-    plan["warnings"]=[w for w in (plan.get("warnings") or []) if "مجمعة معلنة" not in str(w)]
+    # Combined state is structural: persist it explicitly (inferring it
+    # once for legacy plans) instead of deleting its warning text.
+    _combined = combined_photo_indexes(plan)
+    if _combined is not None: plan["combined_photos"] = sorted(_combined)
+    _chosen = _chosen_photo_indexes(plan)
+    for rep in plan.get("photo_report") or []:
+        try: _idx = int(rep.get("index"))
+        except Exception: continue
+        if _idx in _chosen:
+            _nm = next((c.get("name") for c in plan.get("colors") or []
+                        if _idx in {int(x) for x in (c.get("photo_indexes") or [])}), None)
+            rep["status"] = "مختارة" + (f" للون {_nm}" if _nm else "")
+        elif _combined and _idx in _combined:
+            rep["status"] = "مستبعدة: صورة مجمعة"
+        elif rep.get("status") == "مش مستخدمة" and plan.get("ack_unused_photos"):
+            rep["status"] = "مستبعدة بقرارك في «عدل»"
+        elif str(rep.get("status") or "").startswith("مختارة"):
+            rep["status"] = "مستبعدة بقرارك في «عدل»"
     if plan.get("ack_multi_price"):
         plan["warnings"]=[w for w in plan["warnings"] if "أكثر من سعر" not in str(w)]
     if plan.get("ack_layer_disagreement"):
@@ -1576,13 +1832,23 @@ def save_review_edit(conn,item_id,plan,price):
     if _total<=8 and len(plan.get("colors") or [])<=8:
         plan["warnings"]=[w for w in plan["warnings"] if "أكثر من 8" not in str(w)]
     plan["manual_confirmed"]=True  # saving the edit form = owner reviewed it
-    if unconfirmed_colors(plan):
-        # An edit-save must not erase why colours are unconfirmed.
-        plan["warnings"]=review_warnings(plan)
-    else:
+    if not unconfirmed_colors(plan):
         plan["warnings"]=[w for w in plan["warnings"] if not str(w).startswith("الذكاء فشل")]
         plan.pop("ai_failure_reason",None)
+    # Warnings are re-derived live from the saved state: still-blocked
+    # reasons stay, resolved ones (confirmed colours, removed combined,
+    # acknowledged unused) disappear instead of lingering as false alarms.
+    plan["warnings"]=review_warnings(plan)
     plan.pop("approved_price",None)
+    # Any range the owner typed/stored («37-41») is saved expanded, in the
+    # general field and per colour alike.
+    plan["sizes"]=expand_size_entries(plan.get("sizes") or [])
+    for _c in plan.get("colors") or []:
+        _c["sizes"]=expand_size_entries(_c.get("sizes") or [])
+    if isinstance(plan.get("sizes_by_color"),dict):
+        plan["sizes_by_color"]={_k:expand_size_entries(_v or []) for _k,_v in plan["sizes_by_color"].items()}
+    if plan.get("category")=="shoes":
+        plan["sizes_by_color"]={c["name"]:list(c["sizes"]) for c in plan.get("colors") or [] if c.get("name") and c.get("sizes")}
     _dims=None
     _row=conn.execute("SELECT sizes FROM items WHERE id=?",(item_id,)).fetchone()
     if _row and _row["sizes"] and "x" in str(_row["sizes"]): _dims=_row["sizes"]
@@ -1599,6 +1865,16 @@ def save_review_edit(conn,item_id,plan,price):
     # a gap is accepted only if the owner actually TOUCHED sizes/colours in this save (an untouched save must not wave it through)
     plan["ack_sizes"]=sg if _csz(before)!=_csz(plan) else [g for g in sg if g in keep_s]
     plan["ack_colors"]=cg if _cn(before)!=_cn(plan) else [g for g in cg if g in keep_c]
+    # Size-range conflict: acknowledged only by actually touching sizes or
+    # colours in this save (or a prior such acknowledgement); an untouched
+    # save keeps the approval gate.
+    def _csmap(p): return {str(normalize_color(c.get("name"))):tuple(expand_size_entries(c.get("sizes") or [])) for c in (p.get("colors") or [])}
+    if plan.get("size_range_conflict"):
+        if _csz(before)!=_csz(plan) or _csmap(before)!=_csmap(plan) or before.get("ack_size_range_conflict"):
+            plan["ack_size_range_conflict"]=True
+            plan["warnings"]=[w for w in plan.get("warnings") or [] if "تعارض مقاسات صريح" not in str(w)]
+        else:
+            plan.pop("ack_size_range_conflict",None)
     _set_status(conn,item_id,"awaiting_review","manual-review",review=plan,error="")
     conn.commit(); return plan
 
@@ -1637,14 +1913,22 @@ def _ai_cascade(item, full, msg_ids, provs, dead, lock, failures=None):
     """
     failures = failures if failures is not None else {}
     problems, used, best = ["لسه ما اخترتش مزود ذكاء أساسي واحتياطي من الإعدادات، أو المختار بلا مفتاح — دي مسودة يدوية"], None, None
+    attempts = []
     for prov in list(provs)[:2]:
         with lock:
-            if prov.name in dead: continue
+            if prov.name in dead:
+                attempts.append({"provider": prov.name, "code": None,
+                                 "reason": f"{getattr(prov, 'label', prov.name)}: واقف لباقي الدفعة بعد فشل سابق"})
+                continue
         try:
-            review = prov.review(item.get("text") or "", full)
+            review, _first = _call_provider(
+                lambda: prov.review(item.get("text") or "", full))
         except Exception as e:
             with lock: dead.add(prov.name)
-            problems = [ai_error_reason(prov.name, e) + " — وقف لباقي الدفعة"]; continue
+            reason = ai_error_reason(prov.name, e) + " — وقف لباقي الدفعة"
+            attempts.append({"provider": prov.name, "code": ai_error_code(e),
+                             "reason": reason})
+            problems = [a["reason"] for a in attempts]; continue
         try: cand, warns = validate_review(review, item, len(full), full, photo_msg_ids=msg_ids)
         except Exception as e:
             cand, warns = None, [f"{prov.name}: رد مش مفهوم ({type(e).__name__})"]
@@ -1653,52 +1937,110 @@ def _ai_cascade(item, full, msg_ids, provs, dead, lock, failures=None):
                 failures[prov.name] = failures.get(prov.name, 0) + 1
                 if failures[prov.name] >= 2: dead.add(prov.name)
             problems = warns; continue
-        if best is None or len(warns) < best[0]:
-            best = (len(warns), cand, prov.name, review)
-        if not warns:
-            return {"plan": cand, "problems": [], "used": prov.name, "review": review}
+        score = len(warns)  # fallback note below must not distort the pick
+        if attempts:
+            cand = dict(cand)
+            cand.setdefault("warnings", []).append(
+                "مزود قبله فشل (" + "؛ ".join(a["reason"] for a in attempts)
+                + f") — التحليل ده من {getattr(prov, 'label', prov.name)}، راجع الألوان بنفسك")
+            warns = cand["warnings"]
+        if best is None or score < best[0]:
+            best = (score, cand, prov.name, review)
+        if not attempts and not warns:
+            return {"plan": cand, "problems": [], "used": prov.name,
+                    "review": review, "attempts": attempts}
         problems = warns
         # Doubtful primary may use the single backup; never a third provider.
     if best is not None:
         _n, plan, used, review = best
-        return {"plan": plan, "problems": plan.get("warnings") or [], "used": used, "review": review}
-    return {"plan": None, "problems": problems, "used": used, "review": None}
+        return {"plan": plan, "problems": plan.get("warnings") or [],
+                "used": used, "review": review, "attempts": attempts}
+    return {"plan": None, "problems": problems, "used": used,
+            "review": None, "attempts": attempts}
 
 def _layered_review(item, full, msg_ids, secrets, dead, lock):
-    """Layered mode: deterministic caption rules first (no AI), one
-    independent image provider for colours/type/combined/colour-size,
-    and a text provider ONLY when the caption is ambiguous. Disagreement
-    or uncertainty flags the model for the user; never silent approval.
-    Requests: 1 image request per selected model, +1 text request only
-    for ambiguous captions."""
+    """Layered mode: deterministic caption rules first (no AI), an image
+    provider CHAIN for colours/type/combined/colour-size — the chosen
+    image provider, then the configured backup, then the text provider
+    as a vision fallback — and the text provider ONLY when the caption
+    is ambiguous. A transient failure (5xx/network/timeout) is retried
+    once on the same provider; any final failure stops that provider
+    for the rest of the batch and the NEXT chain provider analyses this
+    model instead of a manual draft (21 Dec root: one 5xx used to make
+    the whole batch manual while the configured backup sat unused).
+    Every attempt's code + Arabic reason is kept on the plan. Requests:
+    1 image request per model normally, +1 retry/fallback only on
+    failure, +1 text request only for ambiguous captions."""
     caption = item.get("text") or ""
     image_name = secrets.get("ai_image_provider") or secrets.get("ai_primary")
     text_name = secrets.get("ai_text_provider") or "gemini"
     if image_name not in PROVIDER_CLASSES:
-        return {"plan": None, "used": None, "review": None,
+        return {"plan": None, "used": None, "review": None, "attempts": [],
                 "problems": ["وضع الطبقات شغال بس لسه ما اخترتش مزود الصور من الإعدادات — دي مسودة يدوية"]}
-    image_prov = PROVIDER_CLASSES[image_name](secrets)
-    if not image_prov.available():
-        return {"plan": None, "used": None, "review": None,
-                "problems": [f"مزود الصور المختار ({image_prov.label}) بلا مفتاح مسجل — دي مسودة يدوية"]}
-    with lock:
-        if image_name in dead:
-            return {"plan": None, "used": None, "review": None,
-                    "problems": [f"مزود الصور ({image_prov.label}) واقف لباقي الدفعة بعد فشل سابق — دي مسودة يدوية"]}
-    try:
-        review = image_prov.review(caption, full)
-    except Exception as e:
-        with lock: dead.add(image_name)
-        return {"plan": None, "used": None, "review": None,
-                "problems": [ai_error_reason(image_name, e) + " — وقف لباقي الدفعة"]}
-    try:
-        plan, warns = validate_review(review, item, len(full), full,
-                                      photo_msg_ids=msg_ids)
-    except Exception as e:
-        plan, warns = None, [f"{image_prov.label}: رد مش مفهوم ({type(e).__name__})"]
+    chain = []
+    for name in (image_name, secrets.get("ai_backup"), text_name):
+        if name in PROVIDER_CLASSES and name not in chain:
+            chain.append(name)
+    attempts = []
+    plan = review = used_name = None
+    for name in chain:
+        prov = PROVIDER_CLASSES[name](secrets)
+        if not prov.available():
+            attempts.append({"provider": name, "code": None,
+                             "reason": f"{prov.label}: بلا مفتاح مسجل — اتخطى"})
+            continue
+        with lock:
+            is_dead = name in dead
+        if is_dead:
+            attempts.append({"provider": name, "code": None,
+                             "reason": f"{getattr(prov, 'label', prov.name)}: واقف لباقي الدفعة بعد فشل سابق"})
+            continue
+        try:
+            review, first_err = _call_provider(
+                lambda prov=prov: prov.review(caption, full))
+        except Exception as e:
+            with lock: dead.add(name)
+            attempts.append({"provider": name, "code": ai_error_code(e),
+                             "reason": ai_error_reason(name, e)
+                                       + " — وقف لباقي الدفعة"})
+            continue
+        if not isinstance(review, dict):
+            with lock: dead.add(name)
+            attempts.append({"provider": name, "code": None,
+                             "reason": f"{prov.label}: رد فاسد مش قاموس "
+                                       f"({type(review).__name__}) — وقف لباقي الدفعة"})
+            continue
+        try:
+            cand, warns = validate_review(review, item, len(full), full,
+                                          photo_msg_ids=msg_ids)
+        except Exception as e:
+            cand, warns = None, [f"{prov.label}: رد مش مفهوم ({type(e).__name__}: {str(e)[:120]})"]
+        if cand is None:
+            with lock: dead.add(name)
+            attempts.append({"provider": name, "code": None,
+                             "reason": "؛ ".join(map(str, warns))
+                                       + " — وقف لباقي الدفعة"})
+            continue
+        if first_err is not None:
+            attempts.append({"provider": name, "code": ai_error_code(first_err),
+                             "reason": ai_error_reason(name, first_err)
+                                       + " — نجح في إعادة المحاولة"})
+        plan, used_name = cand, name
+        break
     if plan is None:
-        return {"plan": None, "used": image_name, "review": review, "problems": warns}
+        return {"plan": None, "used": None, "review": None,
+                "attempts": attempts,
+                "problems": [a["reason"] for a in attempts] or
+                            ["مفيش مزود صور متاح في سلسلة الطبقات — دي مسودة يدوية"]}
+    image_name = used_name
     plan = dict(plan); warnings = list(plan.get("warnings") or [])
+    if attempts:
+        used_label = PROVIDER_INFO.get(used_name, {}).get("label", used_name)
+        warnings.append(
+            "تحليل الصور ما جاش من أول مزود: "
+            + "؛ ".join(a["reason"] for a in attempts)
+            + f" — التحليل ده من {used_label}، راجع الألوان بنفسك")
+        plan["warnings"] = warnings
     ev = caption_evidence(caption)
     parsed = parse_details(caption, section=item.get("section"),
                            channel_id=item.get("channel_id"),
@@ -1706,17 +2048,19 @@ def _layered_review(item, full, msg_ids, secrets, dead, lock):
     ambiguous = bool(ev.get("ambiguities")
                      or parsed.get("extraction_status") == "review")
     plan["layered"] = {"image_provider": image_name, "text_provider": text_name,
+                       "image_chain": chain, "image_attempts": attempts,
                        "caption_ambiguous": ambiguous, "text_used": False}
     if not ambiguous:
         return {"plan": plan, "problems": warnings, "used": f"layered:{image_name}",
-                "review": review}
+                "review": review, "attempts": attempts}
     # Ambiguous caption: text layer runs, independent of the image layer.
     def _flag(msg):
         plan["layer_review_required"] = True
         if msg not in warnings: warnings.append(msg)
         plan["warnings"] = warnings
         return {"plan": plan, "problems": warnings,
-                "used": f"layered:{image_name}+{text_name}", "review": review}
+                "used": f"layered:{image_name}+{text_name}", "review": review,
+                "attempts": attempts}
     if text_name == image_name:
         return _flag("طبقة النص: مزود النص هو نفسه مزود الصور، فمفيش مراجعة مستقلة للنص الغامض — راجع بنفسك")
     text_prov = PROVIDER_CLASSES[text_name](secrets) if text_name in PROVIDER_CLASSES else None
@@ -1728,10 +2072,16 @@ def _layered_review(item, full, msg_ids, secrets, dead, lock):
     if text_dead:
         return _flag(f"طبقة النص: مزود النص ({text_prov.label}) واقف لباقي الدفعة بعد فشل — راجع النص الغامض بنفسك")
     try:
-        text_review = text_prov.review_text(caption)
+        text_review, _first = _call_provider(
+            lambda: text_prov.review_text(caption))
     except Exception as e:
         with lock: dead.add(text_name)
         return _flag("طبقة النص فشلت: " + ai_error_reason(text_name, e) + " — راجع النص الغامض بنفسك")
+    if not isinstance(text_review, dict):
+        # A corrupt text reply must flag THIS model, never crash the batch
+        # and lose every prepared model with it (audit X3).
+        with lock: dead.add(text_name)
+        return _flag(f"طبقة النص: رد فاسد مش قاموس ({type(text_review).__name__}) — راجع النص الغامض بنفسك")
     plan["layered"]["text_used"] = True
     disagreements = []
     if text_review.get("category") and text_review["category"] != plan.get("category"):
@@ -1773,7 +2123,8 @@ def _layered_review(item, full, msg_ids, secrets, dead, lock):
         plan["layer_review_required"] = True
         plan["warnings"] = warnings
     return {"plan": plan, "problems": warnings,
-            "used": f"layered:{image_name}+{text_name}", "review": review}
+            "used": f"layered:{image_name}+{text_name}", "review": review,
+            "attempts": attempts}
 
 def _explicit_subcategory(cat, text):
     """Type only when the merchant caption says it plainly; else None so
@@ -1802,26 +2153,39 @@ def manual_fallback_plan(item, photo_count, reason):
     """AI failure still enters manual review with a deterministic draft.
     Colours are explicitly unconfirmed, so approval stays blocked."""
     section=item.get("section") or item.get("category")
-    cat={"shoes_main":"shoes","shoes_jard":"shoes","shoes_discounts":"shoes","bags":"bags","gold":"gold"}.get(section,"shoes")
+    cat={"shoes_main":"shoes","bags":"bags","gold":"gold"}.get(section,"shoes")
     cat_name,subs=CATEGORIES[cat]
     cap=parse_caption_sizes(item.get("text") or "")
-    sizes=cap.get("sizes") or []
+    parsed=parse_details(item.get("text") or "",section=section,
+                         channel_id=item.get("channel_id"),photo_count=photo_count,
+                         category=item.get("category"))
+    size_range_conflict=bool(parsed.get("size_range_conflict"))
+    if size_range_conflict and parsed.get("sizes"):
+        sizes=[x for x in str(parsed["sizes"]).split(",") if x]
+    else:
+        sizes=cap.get("sizes") or []
     colors=[]
     if cat in ("gold","watches"):
         colors=[{"name":None,"photo_index":None,"photo_indexes":list(range(1,min(photo_count,8)+1)),"sizes":[]}]
     else:
         for i in range(1,min(photo_count,8)+1):
-            colors.append({"name":"لون غير مؤكد","photo_index":i,"photo_indexes":[i],"sizes":sizes if cat=="shoes" else []})
+            colors.append({"name":"لون غير مؤكد","photo_index":i,"photo_indexes":[i],
+                           "sizes":[] if size_range_conflict else sizes if cat=="shoes" else []})
     sub=_explicit_subcategory(cat, item.get("text") or "")
     name=(sub or cat_name)+(f" {item['code']}" if item.get("code") else "")
+    _warnings=[f"الذكاء فشل ({reason}) — دي مسودة يدوية، أكد القسم والنوع وكل لون وصورته قبل صح"]
+    if size_range_conflict:
+        _warnings.append("تعارض مقاسات صريح: الكابشن فيه نطاق عام وقوائم ألوان بمقاسات جزئية — القوائم الجزئية ما اتوسعتش بالنطاق، والاعتماد محجوب لحد ما تراجع مقاسات كل لون في «عدل» وتحفظ")
     return {"category":cat,"category_name":cat_name,"subcategory":sub,"name":name,
-            "sizes":sizes if cat=="shoes" else [],"sizes_by_color":cap.get("by_color") or {},
+            "sizes":sizes if cat=="shoes" else [],
+            "sizes_by_color":{normalize_color(k):list(v) for k,v in (parsed.get("color_sizes") or {}).items() if normalize_color(k)},
+            "size_range":parsed.get("size_range"),"size_range_conflict":size_range_conflict,
             "colors":colors,"confidence":0.0,"manual_fallback":True,
             "photo_selection_required":bool(cat in ("gold","watches") and photo_count>8),
             "photo_count_total":photo_count,
             "description":safe_description(cat_name,sub,[],sizes if cat=="shoes" else []),
             "ai_failure_reason":str(reason),
-            "warnings":[f"الذكاء فشل ({reason}) — دي مسودة يدوية، أكد القسم والنوع وكل لون وصورته قبل صح"],
+            "warnings":_warnings,
             "merchant_price":item.get("price"),"photo_mismatch":False,
             "photo_report":[{"index":i,"status":"محتاجة تأكيد يدوي"} for i in range(1,photo_count+1)]}
 
@@ -1856,7 +2220,8 @@ def process_picks(conn, db_path, item_ids=None, site=None, provider_list=None,
         "SELECT item_id FROM upload_items WHERE status IN "
         "('uploaded','duplicate','awaiting_review','skipped','approved','failed')")}
     rows = [r for r in rows if r["id"] not in busy or r["id"] in reanalyze]
-    results = {"awaiting_review": [], "duplicate": [], "held": [], "failed": [], "repair_needed": []}
+    results = {"awaiting_review": [], "duplicate": [], "held": [], "failed": [], "repair_needed": [],
+               "ai_failed": [], "ai_fallback": []}
     if not rows: return results
     try:
         cat = catalog if catalog is not None else enrich_catalog_gold_fingerprints(conn, site.catalog())
@@ -1877,6 +2242,10 @@ def process_picks(conn, db_path, item_ids=None, site=None, provider_list=None,
                 batch_stripped.setdefault(_code_stripped(r["code"]),(r["id"],r["code"]))
     for item in rows:
         iid = item["id"]
+        if item.get("section") not in (None,"shoes_main","bags","gold"):
+            _set_status(conn, iid, "held", "blocked",
+                        error="البند ده من قسم قديم مش شغال في البرنامج دلوقتي — محجوب عن التجهيز والرفع، وبياناته محفوظة زي ما هي")
+            results["held"].append((iid, "قسم قديم")); continue
         block = override_deficiency_block(item.get("block_reason") or item_block_reason(item.get("text"), item.get("photo_count"), item.get("section"), item.get("price"), item.get("code"), item.get("duplicate_of_msg_id")), item.get("grouping_warning"))
         if item.get("status") in ("alert", "ignored") or block:
             _set_status(conn, iid, "held", "blocked", error=block or "البند محجوب عن التجهيز والرفع")
@@ -2012,8 +2381,11 @@ def process_picks(conn, db_path, item_ids=None, site=None, provider_list=None,
                          (pr["key"], json.dumps(o["review"], ensure_ascii=False)))
             conn.commit()
         if plan is None:
-            plan=manual_fallback_plan(pr["item"],len(pr["full"]),"; ".join(map(str,o["problems"]))[:240])
+            # Keep EVERY provider's code+reason (was truncated at 240 chars,
+            # which cut the diagnosis off mid-sentence).
+            plan=manual_fallback_plan(pr["item"],len(pr["full"]),"; ".join(map(str,o["problems"]))[:900])
             plan["photo_msg_ids"]=pr["ids"]
+            plan["ai_attempts"]=o.get("attempts") or []
         if pr.get("gold_warn"):
             gw=pr["gold_warn"]; prod=gw.get("product") or {}
             plan["gold_catalog_match"]={"level":gw["level"],"product_id":prod.get("id"),"unverified":gw.get("unverified") or 0}
@@ -2035,10 +2407,16 @@ def process_picks(conn, db_path, item_ids=None, site=None, provider_list=None,
         if o["plan"] is None:
             _set_status(conn, iid, "awaiting_review", "manual-review-ai-failed", provider=used,
                         review=plan, error="؛ ".join(plan["warnings"]))
-            results["awaiting_review"].append((iid, plan["warnings"])); continue
+            results["awaiting_review"].append((iid, plan["warnings"]))
+            # Counted apart so the job can never report a silent «done»
+            # while colours are unconfirmed manual drafts.
+            results["ai_failed"].append((iid, plan.get("ai_failure_reason") or ""))
+            continue
         _set_status(conn, iid, "awaiting_review", "manual-review", provider=used,
                     review=plan, error="؛ ".join(plan.get("warnings") or []))
         results["awaiting_review"].append((iid, plan.get("warnings") or []))
+        if o.get("attempts"):
+            results["ai_fallback"].append((iid, used))
     set_setting(conn, "last_upload_run", json.dumps(
         {k: len(v) for k, v in results.items()}, ensure_ascii=False))
     return results
@@ -2057,7 +2435,8 @@ def reanalyze_review_items(conn, db_path, item_ids=None, site=None,
         ids = [i for i in ids if i in wanted]
     if not ids:
         return {"awaiting_review": [], "duplicate": [], "held": [],
-                "failed": [], "repair_needed": []}
+                "failed": [], "repair_needed": [], "ai_failed": [],
+                "ai_fallback": []}
     return process_picks(conn, db_path, item_ids=ids, site=site,
                          provider_list=provider_list, catalog=catalog,
                          reanalyze_ids=ids)

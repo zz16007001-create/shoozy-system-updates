@@ -1,35 +1,176 @@
 """Mobile UI — local SQLite only. No Telethon/asyncio in handlers.
 White & Blue Professional Dashboard (Design 02, approved 21 Dec 2026):
-موديلات / معاينة / مراجعة / خصومات / حالة الرفع / المزيد + shoe inventory.
-Gold: one post = one card. Discounts: final selling price per model,
-written on the selected original photo and downloaded to the gallery.
+موديلات / معاينة / مراجعة / حالة الرفع / المزيد.
+Main channels only (احذية/شنط/دهب). Gold: one post = one card.
 Approved website models upload as one program-imported ZIP.
 """
-import html, io, json, os, re, secrets, subprocess, sys, threading
+import hashlib, html, io, json, os, re, secrets, subprocess, sys, tempfile, threading, time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, quote
 from app.core import (sizes_from_text, DB_PATH, SECTIONS, db, connect, digest, pick, preview_items, repair,
-                      channel_section, color_sizes, color_ranges, search_code, image_search,
+                      channel_section, search_code, image_search,
                       dhash_bytes, get_setting, set_sync_progress, sync_status,
                       queue_job, retention_days, request_sync_cancel,
-                      photo_ids_by_ordinal, rehash_all, DEFAULT_DAYS, burn_alerts, override_deficiency_block,
+                      rehash_all, DEFAULT_DAYS, override_deficiency_block,
                       item_color_sizes, item_extraction_reasons, digest_window)
 from app.ai_upload import (masked_secrets, save_secrets, upload_status, CATEGORIES,
                            review_queue, review_counts, approve_item, skip_item, save_review_edit,
                            release_exported_item, test_ai_keys, compare_providers, PROVIDER_INFO,
                            review_warnings)
-from app.updater import current_version, check_update, apply_update
+from app.updater import current_version, check_update, apply_update, recover_interrupted
+from app.reliability import list_backups, stage_restore, apply_pending_restore
 
 PAGE = 30
 db_path_global = [DB_PATH]
-def _local_token(db_path):
-    p=Path(db_path).parent/'ui-token.txt'
+def _atomic_write_0600(path, text):
+    """Write via a fresh mkstemp file (0600 from the first byte) + rename.
+    A pre-planted symlink at the target or at a predictable .tmp name is
+    never followed, so secrets/token can never land in another file."""
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + '.', suffix='.tmp')
     try:
-        if p.exists() and len(p.read_text().strip())>=24:return p.read_text().strip()
-    except Exception:pass
-    tok=secrets.token_urlsafe(32);p.parent.mkdir(parents=True,exist_ok=True);p.write_text(tok);os.chmod(p,0o600);return tok
+        with os.fdopen(fd, 'w', encoding='utf-8') as f: f.write(text)
+        os.replace(tmp, path); os.chmod(path, 0o600)
+    except Exception:
+        try: os.unlink(tmp)
+        except Exception: pass
+        raise
+
+def _local_token(db_path):
+    p = Path(db_path).parent / 'ui-token.txt'
+    try:
+        if p.is_file() and not p.is_symlink():
+            tok = p.read_text().strip()
+            if len(tok) >= 24:
+                try: os.chmod(p, 0o600)
+                except Exception: pass
+                return tok
+    except Exception: pass
+    tok = secrets.token_urlsafe(32); _atomic_write_0600(p, tok); return tok
+
+def rotate_local_token(db_path):
+    """Fresh session token on every UI start: a token leaked from an old
+    page/screenshot stops working at the next program restart."""
+    tok = secrets.token_urlsafe(32)
+    _atomic_write_0600(Path(db_path).parent / 'ui-token.txt', tok); return tok
+
+# --- one-time login link per boot + device cookie ---------------------
+# Reading the UI used to need no credential, so any app on the phone
+# could open the local page, read the write token out of it, and post
+# as the owner. Now serve() creates a fresh one-time login code on
+# every start, prints the link locally (Termux screen / run.log) and
+# writes it to data/login-link.txt (0600, inside Termux private data;
+# termux/open.sh opens that link in one tap). Opening the link once
+# plants an HttpOnly device cookie and kills that code (a fresh code
+# replaces it in the link file, so the shortcut always recovers).
+# After that the normal home-screen shortcut just works, across
+# restarts too: the cookie's hash (never the cookie itself) is kept in
+# data/ui-cookie.txt with a 180-day expiry, and every login rotates
+# the cookie so any older copy stops working. Deleting
+# data/ui-cookie.txt revokes the cookie at once. The login code is a
+# different secret from the write token and never appears in any page.
+COOKIE_NAME = 'shoozy_auth'
+COOKIE_MAX_AGE = 180 * 24 * 3600
+
+class LoginState:
+    def __init__(self, db_path, port=8765):
+        self.db_path = str(db_path); self.port = int(port)
+        self._lock = threading.Lock(); self._code_hash = None; self.link = ''
+        self._new_code()
+
+    def _dir(self):
+        return Path(self.db_path).parent
+
+    def _new_code(self):
+        code = secrets.token_urlsafe(32)
+        self._code_hash = hashlib.sha256(code.encode()).hexdigest()
+        self.link = f'http://127.0.0.1:{self.port}/login?code={code}'
+        try: _atomic_write_0600(self._dir() / 'login-link.txt', self.link + '\n')
+        except Exception: pass
+        return self.link
+
+    def set_port(self, port):
+        with self._lock:
+            if int(port) != self.port:
+                self.port = int(port); self._new_code()
+
+    def try_login(self, code):
+        """Valid one-time code -> fresh device-cookie value (code is
+        consumed and replaced). Anything else -> None."""
+        if not code:
+            return None
+        digest = hashlib.sha256(str(code).encode()).hexdigest()
+        with self._lock:
+            if not self._code_hash or not secrets.compare_digest(
+                    digest, self._code_hash):
+                return None
+            cookie = secrets.token_urlsafe(32)
+            expiry = int(time.time()) + COOKIE_MAX_AGE
+            _atomic_write_0600(
+                self._dir() / 'ui-cookie.txt',
+                f"{hashlib.sha256(cookie.encode()).hexdigest()} {expiry}\n")
+            self._new_code()  # consumed code dies; link file gets a fresh one
+            return cookie
+
+    def cookie_valid(self, cookie):
+        if not cookie:
+            return False
+        try:
+            p = self._dir() / 'ui-cookie.txt'
+            if p.is_symlink() or not p.is_file():
+                return False
+            parts = p.read_text().split()
+            if len(parts) != 2 or int(parts[1]) < time.time():
+                return False
+            return secrets.compare_digest(
+                hashlib.sha256(str(cookie).encode()).hexdigest(), parts[0])
+        except Exception:
+            return False
+
+def make_login_state(db_path, port=8765):
+    return LoginState(db_path, port)
+
+def _cookie_from_header(header):
+    for part in str(header or '').split(';'):
+        name, sep, value = part.strip().partition('=')
+        if sep and name == COOKIE_NAME:
+            return value.strip().strip('"')
+    return ''
+
+# --- output-encoding helpers: every merchant/channel/user string is text, never HTML/JS
+def _esc(v):
+    return html.escape(str(v if v is not None else ''))
+
+def _json_script(obj):
+    """JSON safe to inline in <script>: no </script> or <!-- breakout."""
+    return (json.dumps(obj, ensure_ascii=False).replace('<', '\\u003c')
+            .replace('>', '\\u003e').replace('&', '\\u0026')
+            .replace('\u2028', '\\u2028').replace('\u2029', '\\u2029'))
+
+def _safe_url(u):
+    u = str(u or '').strip()
+    return u if u.lower().startswith(('https://', 'http://')) else ''
+
+def _safe_media_path(db_path, value):
+    """A thumb/full path from the DB may only serve an image file that really
+    lives inside the program data dir (symlinks resolved first). A poisoned
+    or restored-DB path pointing at secrets.json / outside files -> None."""
+    try:
+        if not value: return None
+        base = Path(db_path).parent.resolve()
+        p = Path(str(value)).resolve()
+        if p.suffix.lower() not in ('.jpg', '.jpeg', '.png', '.webp'): return None
+        if not p.is_relative_to(base) or not p.is_file(): return None
+        return p
+    except Exception:
+        return None
+
+MAX_POST_BYTES = 12 * 1024 * 1024
+CSP = ("default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+       "img-src 'self'; connect-src 'self'; manifest-src 'self'; object-src 'none'; "
+       "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 CSS = """
 :root{--primary:#2459A6;--primary-dark:#1B2A41;--primary-light:#E7EEF8;--background:#F5F8FC;--surface:#FFFFFF;--text-primary:#1B2A41;--text-secondary:#53657C;--border:#E1E8F1;--success:#20704F;--success-bg:#E7F5EF;--warning:#D97706;--danger:#DC4545}
 *{box-sizing:border-box}html,body{max-width:100%;overflow-x:hidden}
@@ -153,12 +294,10 @@ ICONS={
  'models':'<path d="M4 7h16M4 12h16M4 17h10"/>',
  'preview':'<path d="M21 4 3 11l6 2 2 6 3-5 5 4z"/>',
  'review':'<path d="M5 12l4 4L19 6"/>',
- 'discounts':'<path d="M19 5 5 19"/><circle cx="7" cy="7" r="2.5"/><circle cx="17" cy="17" r="2.5"/>',
  'upload':'<path d="M12 16V4m0 0 4 4m-4-4L8 8"/><path d="M4 16v4h16v-4"/>',
  'more':'<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
  'search':'<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
  'settings':'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.5 4.5l2 2M17.5 17.5l2 2M19.5 4.5l-2 2M6.5 17.5l-2 2"/>',
- 'jard':'<path d="M4 5h16M4 12h16M4 19h16"/><path d="M8 5v14M16 5v14"/>',
  'image':'<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m5 17 5-5 3 3 3-3 3 3"/>',
  'code':'<path d="m8 8-4 4 4 4M16 8l4 4-4 4"/>',
 }
@@ -201,19 +340,23 @@ def search_card(it, badge=''):
     price = f"<span class=price>السعر: {fmt(it['price'])}</span>" if it.get('price') is not None else ''
     if it.get('price_shop') is not None: price += f" · محل: {fmt(it['price_shop'])}"
     ev = ''
-    if it.get('section') in ('shoes_jard', 'shoes_discounts'):
-        ev = ''.join(f"<br>{html.escape(k)}: {' '.join(map(str, v))}" for k, v in item_color_sizes(it).items())
+    if it.get('section') == 'shoes_main':
+        ev = ''.join(f"<br>{_esc(k)}: {_esc(' '.join(map(str, v)))}" for k, v in item_color_sizes(it).items())
     sz = ('<br>مقاس: ' + html.escape(str(it['sizes']))) if it.get('sizes') and not ev else ''
     if it.get('block_reason'): sz += f"<br><span class=blocked>{html.escape(str(it['block_reason']))}</span>"
     return (f"<div class=res>{img}<div><b>{html.escape(str(it.get('code') or 'بدون كود'))}</b> {badge}{rep_}<br>"
             f"{price}{sz}{ev}{merchant_text(it)}</div></div>")
 
-def fmt(v): return str(int(v)) if isinstance(v, (int, float)) and float(v).is_integer() else str(v)
+def fmt(v):
+    if isinstance(v, (int, float)) and float(v).is_integer(): return str(int(v))
+    if isinstance(v, (int, float)): return str(v)
+    return _esc(v)
 def telegram_link(it):
-    cid = str(it.get('channel_id') or '')
-    if cid.startswith('-100'): cid = cid[4:]
-    elif cid.startswith('100') and len(cid) > 10: cid = cid[3:]
-    return f"https://t.me/c/{cid}/{it['msg_id']}" if cid and it.get('msg_id') else '#'
+    raw_cid = str(it.get('channel_id') or '')
+    cid = re.sub(r'\D', '', raw_cid[4:] if raw_cid.startswith('-100') else raw_cid)
+    if cid.startswith('100') and len(cid) > 10: cid = cid[3:]
+    mid = re.sub(r'\D', '', str(it.get('msg_id') or ''))
+    return f"https://t.me/c/{cid}/{mid}" if cid and mid else '#'
 
 def _card_img(it):
     link = telegram_link(it)
@@ -228,11 +371,6 @@ def _card_img(it):
                 f"onerror=\"this.outerHTML='<span class=noimg>الصورة لسه ما وصلتش<br>دوس افتح البوست</span>'\"></a>")
     return f"<a class=noimg href='{link}' target=_blank rel=noopener>الصورة لسه ما وصلتش<br>دوس افتح البوست</a>"
 
-def _color_sizes_html(it):
-    cs = item_color_sizes(it)
-    if not cs: return ''
-    return '<br>' + '<br>'.join(f"{html.escape(str(k))}: {' '.join(map(str, v))}" for k, v in cs.items())
-
 def card(it, mode='website'):
     """Minimal card data per the approved design; the rest stays in the
     program but is not shown. Photo opens the Telegram post."""
@@ -246,9 +384,7 @@ def card(it, mode='website'):
     if blocked and blocked != it.get('grouping_warning'):
         warn += f"<br><span class=blocked>{html.escape(str(blocked))}</span>"
     price = fmt(it['price']) if it.get('price') is not None else '-'
-    if mode in ('jard', 'discount'):
-        body = f"<b>{code}</b><br><span class=price>السعر: {price}</span>{_color_sizes_html(it)}{warn}"
-    elif it['category'] == 'shoes':
+    if it['category'] == 'shoes':
         body = (f"<b>{code}</b><br><span class=price>السعر: {price}</span>"
                 f"<br>مقاس: {html.escape(str(it.get('sizes') or '-'))}{warn}")
     elif it['category'] == 'bags':
@@ -269,23 +405,18 @@ def card(it, mode='website'):
     if blocked:
         return (f"<div class=card>{img}<div class=pickrow><input type=checkbox disabled>"
                 f"<span class='badge bad'>محجوب</span></div>{body}{merchant}</div>")
-    if mode == 'discount':
-        _cs = item_color_sizes(it)
-        _sz_prefill = ' '.join(sorted({str(x) for v in _cs.values() for x in v}, key=lambda x: float(x))) if _cs else ''
-        extra = (f"<input type=number step=any name=final_price_{it['id']} placeholder='سعر البيع النهائي'>"
-                 f"<input name=sizes_{it['id']} value=\"{html.escape(_sz_prefill)}\" placeholder='مقاسات اللون المختار'>"
-                 f"<a href='/photos?id={it['id']}' target=_blank>صور الموديل ({photos}) — حدد رقم اللون</a>"
-                 f"<input name=photo_{it['id']} placeholder='رقم/أرقام صور اللون (2 أو 1,3)'>"
-                 f"<label><input type=checkbox name=label_{it['id']} value=1 checked> اكتب المقاس وسعر البيع على الصورة</label>")
-        return (f"<div class=card>{img}<div class=pickrow><input type=checkbox name=pick value={it['id']}></div>"
-                f"{body}{merchant}{extra}</div>")
     return (f"<div class=card>{img}<div class=pickrow><input type=checkbox name=pick value={it['id']}></div>"
             f"{body}{merchant}<input type=number step=any name=price_{it['id']} placeholder='سعر الموقع'></div>")
 
 def channels_data(conn):
+    # Main folders only: the folder is the truth (a stale stored section
+    # from before the main-only change never resurfaces), and channels
+    # outside احذية/شنط/دهب are not listed or updatable at all. Their
+    # rows stay in the database untouched.
     rows = []
     for r in conn.execute("SELECT id,name,folder,section FROM channels ORDER BY name"):
-        d = dict(r); d['section'] = d.get('section') or channel_section(d['folder'], d['name']); rows.append(d)
+        d = dict(r); d['section'] = channel_section(d['folder'])
+        if d['section'] in SECTIONS: rows.append(d)
     return rows
 
 def _head(conn, tab):
@@ -303,7 +434,6 @@ def _head(conn, tab):
     nav = (_nav('index', 'موديلات', '/?cat=shoes', 'models')
            + _nav('telegram', 'معاينة', '/?tab=telegram', 'preview')
            + _nav('review', 'مراجعة', '/review', 'review')
-           + _nav('discounts', 'خصومات', '/?tab=discounts', 'discounts')
            + _nav('upload', 'حالة الرفع', '/upload-status', 'upload')
            + f'<button id=moreBtn type=button class="{"on" if tab == "more" else ""}">{icon("more")}<span>المزيد</span></button>')
     _groups = {}
@@ -332,6 +462,26 @@ def _head(conn, tab):
         f"<input name={v['model_field']} value=\"{html.escape(str(_sec.get(v['model_field']) or ''))}\"></label>"
         f"<button class=done type=submit formaction=/settings/test-keys name=test_provider value={k}>اختبار مفتاح {v['label']}</button>"
         for k, v in PROVIDER_INFO.items())
+    _backups = list_backups(db_path_global[0]) if db_path_global[0] else []
+    if _backups:
+        _bopts = ''.join(
+            f'<option value="{html.escape(b["name"], quote=True)}">'
+            f'{html.escape(b["name"])} — {b["bytes"]//1024} كيلوبايت</option>'
+            for b in _backups)
+        backup_html = (
+            '<h4>استعادة نسخة احتياطية</h4>'
+            '<p class=hint>النسخ دي لقاعدة البيانات بس (الموديلات والاختيارات والإعدادات)؛ '
+            'المفاتيح وجلسة تيليجرام والمصغرات برّه القاعدة ومش هتتلمس. الاستعادة بتتجهز '
+            'وتتطبق عند إعادة تشغيل البرنامج، وقبلها بتتعمل نسخة من القاعدة الحالية عشان '
+            'تقدر ترجع لها.</p>'
+            '<form method=post action=/settings/restore-backup>'
+            f'<label>اختار النسخة<select name=backup>{_bopts}</select></label>'
+            '<label><input type=checkbox name=confirm_restore value=1> '
+            'متأكد: استبدل قاعدة البيانات الحالية بالنسخة دي عند إعادة التشغيل</label>'
+            '<button class=done>استعيد النسخة دي</button></form>')
+    else:
+        backup_html = ('<h4>استعادة نسخة احتياطية</h4>'
+                       '<p class=hint>لسه مفيش نسخ احتياطية محفوظة على التليفون.</p>')
     prov_deletes = ''.join(
         f"<label><input type=checkbox name=delete_{v['key_field']} value=1> امسح مفتاح {v['label']}</label>"
         for v in PROVIDER_INFO.values())
@@ -347,7 +497,7 @@ def _head(conn, tab):
 <form method=post action=/update>
 <label class=updDays>المختار: آخر <input type=number name=selected_days min=1 max=365 required value="1"> يوم</label>
 <label class=updDays>كل القنوات/الحفظ: آخر <input type=number name=all_days min=1 max=365 required value="{retention_days(conn)}"> يوم</label>
-<p class=hint>المعاينة اليدوية افتراضيًا يوم واحد. الحدود: 5000 رسالة للقناة كحد أقصى، صورة غلاف مصغرة واحدة لكل موديل، وخصومات الأحذية حتى 12 مصغرة؛ الأصلية لا تنزل للمعاينة. تحديث المختار لا يمسح شيئًا؛ تحديث الكل بأيام أقل يمسح الأقدم.</p>
+<p class=hint>المعاينة اليدوية افتراضيًا يوم واحد. الحدود: 5000 رسالة للقناة كحد أقصى، صورة غلاف مصغرة واحدة لكل موديل؛ الأصلية لا تنزل للمعاينة. تحديث المختار لا يمسح شيئًا؛ تحديث الكل بأيام أقل يمسح الأقدم.</p>
 <div class=updTools style="margin-top:6px"><button type=button onclick="document.querySelectorAll('#updStrip input[name=channel]').forEach(x=>x.checked=true)">علّم على الكل</button><button type=button onclick="document.querySelectorAll('#updStrip input[name=channel]').forEach(x=>x.checked=false)">شيل العلامات</button></div>
 <div class=chanlist>{_chan_html}</div>
 <div class=updBtns><button type=submit name=scope value=selected>حدّث المختار</button><button type=submit name=scope value=all class=alt>حدّث كل القنوات</button></div>
@@ -359,7 +509,6 @@ def _head(conn, tab):
 <button class=close type=button onclick="document.getElementById('moreSheet').hidden=true">إغلاق</button>
 <h4>المزيد</h4>
 <div class=morelist>
-<a href="/?tab=telegram&section=shoes_jard&search=1">{icon('jard')} جرد الأحذية</a>
 <button type=button onclick="document.getElementById('moreSheet').hidden=true;document.getElementById('codeSheet').hidden=false">{icon('code')} بحث بالكود أو بالصورة</button>
 <button type=button onclick="document.getElementById('moreSheet').hidden=true;document.getElementById('setSheet').hidden=false">{icon('settings')} الإعدادات</button>
 <button type=button onclick="document.getElementById('moreSheet').hidden=true;const u=document.getElementById('updStrip');u.hidden=false;window.scrollTo(0,0)">{icon('upload')} تحديث القنوات</button>
@@ -387,7 +536,7 @@ def _head(conn, tab):
 <label>مزود الصور المستقل (وضع الطبقات)<select name=ai_image_provider>{image_opts}</select></label>
 {prov_fields}
 <button class=done type=submit formaction=/settings/test-keys>اختبار كل المفاتيح</button>
-<p class=hint>كل اختبار طلب صغير لوحده، وبيختبر اللي كتبته في الخانات أو المحفوظ لو الخانة فاضية، وبيقول السبب بالعربية من غير ما يعرض المفتاح.</p>
+<p class=hint>اختبار كل مفتاح طلبان صغيران: واحد نص وواحد صورة صغيرة بنفس شكل تحليل الصور، عشان نجاح النص لوحده ما يطمنكش على الصور. بيختبر اللي كتبته في الخانات أو المحفوظ لو الخانة فاضية، وبيقول نتيجة النص والصور كل واحدة لوحدها بالعربية من غير ما يعرض المفتاح.</p>
 <button class=done type=submit formaction=/ai-compare>قارن المزودين على الموديلات المختارة</button>
 <p class=hint>المقارنة بتجرب كل مزود له مفتاح على نفس مصغرات الموديلات المختارة للموقع (أول 10) وبتعرض النوع والألوان وصورة كل لون والتحذيرات جنب بعض، من غير حفظ أو اعتماد أو رفع. عدد الطلبات = عدد الموديلات × عدد المزودين اللي لهم مفاتيح.</p>
 <label>بريد إدارة الموقع {email_state}<input type=email name=site_admin_email autocomplete=off></label>
@@ -399,6 +548,7 @@ def _head(conn, tab):
 <button class=done>حفظ على التليفون</button>
 <button type=button onclick="document.getElementById('setSheet').hidden=true;document.getElementById('progUpdSheet').hidden=false">تحديث البرنامج — الإصدار الحالي {current_version()}</button>
 </form>
+{backup_html}
 </div>
 <div id=codeSheet class=sheet hidden>
 <button class=close type=button onclick="document.getElementById('codeSheet').hidden=true">إغلاق</button>
@@ -418,7 +568,7 @@ sc.onclick=()=>{{sc.classList.add('on');si.classList.remove('on');document.getEl
 si.onclick=()=>{{si.classList.add('on');sc.classList.remove('on');document.getElementById('codeForm').hidden=true;document.getElementById('imgForm').hidden=false}};
 function refreshSelbar(){{
  const picks=[...document.querySelectorAll('input[name=pick]:checked')];
- const priced=picks.filter(x=>{{const f=document.querySelector('input[name="price_'+x.value+'"],input[name="final_price_'+x.value+'"]');return f&&parseFloat(f.value)>0}}).length;
+ const priced=picks.filter(x=>{{const f=document.querySelector('input[name="price_'+x.value+'"]');return f&&parseFloat(f.value)>0}}).length;
  document.querySelectorAll('.selbar').forEach(x=>{{x.classList.toggle('show',picks.length>0);
   const c=x.querySelector('.selcount');if(c)c.textContent='مختار '+picks.length+' · مسعّر '+priced;}});
 }}
@@ -458,20 +608,24 @@ def _pager(base_q, page, total):
     if page<pages-1: out.append(f"<a href='/?{base_q}&page={page+1}' aria-label='التالي'>›</a>")
     return f"<div class=pagerwrap><nav class=pager aria-label='صفحات النتائج'>{''.join(out)}</nav><p class=pagercap>صفحة {page+1} من {pages} — {total} موديل</p></div>"
 
-def burn_alerts_html(conn, channel_id=None, date_from=None, date_to=None):
-    """Burn groups: alert only — channel, price, time, link. No pick box."""
-    try: rows = burn_alerts(conn, channel_id or None, date_from, date_to)
-    except Exception: rows = []
-    if not rows: return ''
-    out = ["<div class=warn><b>تنبيهات حرق — مجموعات سعر موحد/صور كتير (مش موديلات للاختيار):</b>"]
-    for it in rows:
-        link = telegram_link(it)
-        out.append(f"<br>⚠ {html.escape(str(it.get('channel_name') or ''))} · السعر: {fmt(it['price']) if it.get('price') is not None else '-'} · {when_cairo(it.get('posted_at'))} · صور: {it.get('photo_count') or 0} · <a href='{link}' target=_blank rel=noopener >افتح البوست</a>")
-    out.append("</div>")
-    return ''.join(out)
+def _safe_int(v, default=0):
+    try: return int(str(v).strip())
+    except Exception: return default
+
+def _safe_num(v):
+    try: return float(str(v).strip())
+    except Exception: return None
+
+def _clean_filters(filters):
+    f = dict(filters or {})
+    if f.get('channel') not in (None, ''):
+        f['channel'] = str(_safe_int(f['channel'])) if str(f['channel']).strip().lstrip('-').isdigit() else ''
+    for k in ('price_from', 'price_to'):
+        if f.get(k) not in (None, '') and _safe_num(f[k]) is None: f[k] = ''
+    return f
 
 def render(conn, cat=None, tab='index', filters=None, error=''):
-    filters = filters or {}; page = max(0, int(filters.get('page') or 0)); head = _head(conn, tab)
+    filters = _clean_filters(filters); page = max(0, _safe_int(filters.get('page'))); head = _head(conn, tab)
     if filters.get('code'):
         groups = search_code(conn, filters['code']); out = [_head(conn, 'more'), f"<h3>نتائج الكود: {html.escape(filters['code'])}</h4>"]
         if not groups: out.append('<p>الكود مش موجود في البيانات المحلية</p>')
@@ -480,31 +634,6 @@ def render(conn, cat=None, tab='index', filters=None, error=''):
             for it in g['items']:
                 out.append(search_card(it))
         return ''.join(out) + '</body></html>'
-    if tab == 'discounts':
-        when = filters.get('when') or 'today'
-        try:
-            from zoneinfo import ZoneInfo; tz = ZoneInfo('Africa/Cairo')
-        except Exception: tz = timezone(timedelta(hours=2))
-        today = datetime.now(tz).date(); day = today if when == 'today' else today - timedelta(days=1)
-        rows = preview_items(conn, ('shoes_discounts',), filters.get('channel') or None, day.isoformat(), day.isoformat(), filters.get('price_from'), filters.get('price_to'), q=filters.get('q'), include_excluded=bool(filters.get('excluded')))
-        total = len(rows); rows = rows[page*PAGE:(page+1)*PAGE]; cards = ''.join(card(it, 'discount') for it in rows)
-        dchans = [c for c in channels_data(conn) if c['section'] == 'shoes_discounts']
-        sel_name = next((c['name'] for c in dchans if str(c['id']) == str(filters.get('channel') or '')), 'كل قنوات خصومات الأحذية')
-        dopts = '<option value="">كل قنوات خصومات الأحذية</option>' + ''.join(
-            f"<option value={c['id']} {'selected' if str(c['id'])==str(filters.get('channel') or '') else ''}>{html.escape(str(c['name']))}</option>" for c in dchans)
-        return head + f"""<button class=filtersBtn type=button onclick="document.getElementById('fSheet').hidden=false">خانات الخصومات — {html.escape(sel_name)} — {'النهارده' if when=='today' else 'امبارح'} ▾</button>
-<div id=fSheet class=sheet hidden><button class=close type=button onclick="document.getElementById('fSheet').hidden=true">إغلاق</button><h4>خانات الخصومات</h4>
-<form class=fgrid method=get><input type=hidden name=tab value=discounts>
-<label class=wide>قناة الخصومات<select name=channel>{dopts}</select></label>
-<label>اليوم<select name=when><option value=today {'selected' if when=='today' else ''}>النهارده</option><option value=yesterday {'selected' if when=='yesterday' else ''}>امبارح</option></select></label>
-<label>السعر من<input type=number name=price_from value="{html.escape(filters.get('price_from',''))}"></label>
-<label>السعر إلى<input type=number name=price_to value="{html.escape(filters.get('price_to',''))}"></label>
-<label class=wide>كلمة أو صنف<input name=q value="{html.escape(filters.get('q',''))}" placeholder='مثال: كوتشي أو صابو'></label><label class=wide><input type=checkbox name=excluded value=1> إظهار المستبعد بسبب</label>
-<button>بحث</button></form></div>
-<form method=post action=/discount-done>
-<p class=note>سعر القناة بعد الخصم ظاهر في الكارت لمساعدتك؛ اكتب تحت كل موديل سعر البيع النهائي كما سيظهر على الصورة. البرنامج لا يضيف ربحًا من عنده. تنبيه الحرق: خصومات فقط وأكثر من 10 صور، والمقاسات على الصور.</p>
-{burn_alerts_html(conn, filters.get('channel') or None, day.isoformat(), day.isoformat())}<div class=grid>{cards or '<p>لا خصومات في اليوم ده</p>'}</div>
-<div class=selbar><span class=selcount></span><button>تنزيل المختار لفيسبوك</button></div></form>""" + _pager('&'.join(f"{k}={quote(str(v))}" for k, v in ({'tab':'discounts','when':when,'channel':filters.get('channel',''),'price_from':filters.get('price_from',''),'price_to':filters.get('price_to',''),'q':filters.get('q','')}).items() if v != ''), page, total) + '</body></html>'
     if tab != 'telegram':
         cat = cat if cat in ('shoes', 'bags', 'gold') else 'shoes'
         state = filters.get('state') or 'all'
@@ -525,24 +654,8 @@ def render(conn, cat=None, tab='index', filters=None, error=''):
         catrow += (f'<form method=get style="margin:0"><input type=hidden name=cat value={cat}>'
                    f'<select class=statefilter name=state aria-label="فلتر الحالات" onchange="this.form.submit()">{state_opts}</select></form></div>')
         return head + catrow + f"<form method=post action=/done><div class=grid>{cards or '<p>لا موديلات جديدة</p>'}</div><div class=selbar><span class=selcount></span><button>خلصت</button></div></form>" + _pager(f"tab=index&cat={cat}&state={state}", page, total) + '</body></html>'
-    chans = channels_data(conn); section = filters.get('section') or 'shoes_main'
-    is_jard = section == 'shoes_jard'
-    switcher = ('<div class=seg>'
-                f'<a class="{"on" if not is_jard else ""}" href="/?tab=telegram&section=shoes_main">قنوات أساسية</a>'
-                f'<a class="{"on" if is_jard else ""}" href="/?tab=telegram&section=shoes_jard&search=1">جرد الأحذية</a></div>')
-    jard_update = ''
-    if is_jard:
-        jchans = [c for c in chans if c['section'] == 'shoes_jard']
-        jard_update = ('<button class=filtersBtn type=button onclick="document.getElementById(\'jardUpd\').hidden=!document.getElementById(\'jardUpd\').hidden">تحديث قنوات الجرد ▾</button>'
-                       '<div id=jardUpd class=updStrip hidden><h4>تحديث قنوات جرد الأحذية</h4>'
-                       '<form method=post action=/update>'
-                       '<label class=updDays>المختار: آخر <input type=number name=selected_days min=1 max=365 required value="1"> يوم</label>'
-                       '<div class=updTools><button type=button onclick="document.querySelectorAll(\'#jardUpd input[name=channel]\').forEach(x=>x.checked=true)">علّم على الكل</button>'
-                       '<button type=button onclick="document.querySelectorAll(\'#jardUpd input[name=channel]\').forEach(x=>x.checked=false)">شيل العلامات</button></div>'
-                       '<div class=chanlist>' + ''.join(
-                           f"<label><input type=checkbox name=channel value={c['id']}> {html.escape(str(c['name']))}</label>" for c in jchans)
-                       + '</div><div class=updBtns><button type=submit name=scope value=selected>حدّث المختار</button></div></form>'
-                       '<p class=hint>قناة واحدة أو قنوات محددة من الجرد بس، والباقي يفضل زي ما هو من غير تحديث.</p></div>')
+    chans = channels_data(conn)
+    section = filters.get('section') if filters.get('section') in SECTIONS else 'shoes_main'
     opts = ''.join(f"<option value={k} {'selected' if k==section else ''}>{v}</option>" for k, v in SECTIONS.items())
     searched0 = bool(filters.get('search'))
     form = f"""<button class=filtersBtn type=button onclick="document.getElementById('fSheet').hidden=false">خانات المعاينة — {html.escape(SECTIONS.get(section, section))} ▾</button>
@@ -556,17 +669,16 @@ def render(conn, cat=None, tab='index', filters=None, error=''):
 <label>السعر إلى<input type=number name=price_to value="{html.escape(filters.get('price_to',''))}"></label>
 <label>اللون<input name=color value="{html.escape(filters.get('color',''))}" placeholder='مثال: بيج'></label>
 <label>كلمة أو صنف<input name=q value="{html.escape(filters.get('q',''))}" placeholder='مثال: كوتشي'></label>
-<label class=wide id=min_sizes_wrap>أقل عدد مقاسات للون واحد<input type=number min=1 max=6 name=min_sizes value="{html.escape(filters.get('min_sizes',''))}"></label><label class=wide><input type=checkbox name=excluded value=1> إظهار المستبعد بسبب</label>
+<label class=wide><input type=checkbox name=excluded value=1> إظهار المستبعد بسبب</label>
 <button type=submit name=search value=1>بحث</button></form></div>
-<script>const CH={json.dumps(chans, ensure_ascii=False).replace('</', '<\\/')};const S=document.getElementById('section'),C=document.getElementById('channel'),M=document.getElementById('min_sizes_wrap');function fill(){{C.innerHTML='<option value="">كل قنوات القسم</option>'+CH.filter(x=>x.section==S.value).map(x=>`<option value="${{x.id}}">${{x.name}}</option>`).join('');C.value={json.dumps(str(filters.get('channel','')))};M.style.display=S.value=='shoes_jard'?'block':'none'}}S.onchange=fill;fill();</script>"""
+<script>const CH={_json_script(chans)};const S=document.getElementById('section'),C=document.getElementById('channel');function fill(){{C.replaceChildren(new Option('كل قنوات القسم',''));CH.filter(x=>x.section==S.value).forEach(x=>C.add(new Option(x.name,x.id)));C.value={_json_script(str(filters.get('channel','')))}}};S.onchange=fill;fill();</script>"""
     searched = bool(filters.get('search'))
-    rows = preview_items(conn, section, filters.get('channel') or None, filters.get('from') or None, filters.get('to') or None, filters.get('price_from'), filters.get('price_to'), filters.get('min_sizes'), q=filters.get('q'), color=filters.get('color'), include_excluded=bool(filters.get('excluded'))) if searched else []
-    total = len(rows); rows = rows[page*PAGE:(page+1)*PAGE]; cards = ''.join(card(it, 'jard' if is_jard else 'website') for it in rows)
+    rows = preview_items(conn, section, filters.get('channel') or None, filters.get('from') or None, filters.get('to') or None, filters.get('price_from'), filters.get('price_to'), q=filters.get('q'), color=filters.get('color'), include_excluded=bool(filters.get('excluded'))) if searched else []
+    total = len(rows); rows = rows[page*PAGE:(page+1)*PAGE]; cards = ''.join(card(it) for it in rows)
     empty = '<p>لا نتائج مطابقة في البيانات المحلية، وسع التاريخ أو السعر أو دوس تحديث الآن</p>' if searched else '<p>اختار القسم والقناة والتاريخ والسعر ودوس بحث</p>'
     count = f"<p>النتائج: {total} موديل</p>" if searched else ''
     base = '&'.join(f"{k}={quote(str(v))}" for k, v in filters.items() if k != 'page')
-    alerts = burn_alerts_html(conn, filters.get('channel') or None, filters.get('from') or None, filters.get('to') or None) if str(section).endswith('_discounts') and searched else ''
-    return head + switcher + jard_update + form + (f"<p>{html.escape(error)}</p>" if error else '') + count + alerts + f"<form method=post action=/done><div class=grid>{cards or empty}</div><div class=selbar><span class=selcount></span><button>خلصت</button></div></form>" + _pager(base, page, total) + '</body></html>'
+    return head + form + (f"<p>{html.escape(error)}</p>" if error else '') + count + f"<form method=post action=/done><div class=grid>{cards or empty}</div><div class=selbar><span class=selcount></span><button>خلصت</button></div></form>" + _pager(base, page, total) + '</body></html>'
 
 def _review_photos(cur, plan, edit):
     """Upload photos exactly as they will upload; photo tap opens the post."""
@@ -596,8 +708,8 @@ def _review_photos(cur, plan, edit):
             if edit:
                 cells.append(f"""<figure>{_img(ph)}<figcaption>
 <input type=hidden name=photo_index value={int(idx)}>
-<label>اللون<input name=color_name value="{html.escape(str(color.get('name') or ''))}"></label>
-<label>مقاسات اللون<input name=color_sizes value="{html.escape(' '.join(color.get('sizes') or []))}" placeholder='37 38 39'></label>
+<label>اللون<input name=color_name_{int(idx)} value="{html.escape(str(color.get('name') or ''))}"></label>
+<label>مقاسات اللون<input name=color_sizes_{int(idx)} value="{html.escape(' '.join(color.get('sizes') or []))}" placeholder='37 38 39'></label>
 <label><input type=checkbox name=remove_photo value={int(idx)}> شيل الصورة دي</label>
 </figcaption></figure>""")
             else:
@@ -641,12 +753,12 @@ def render_review(conn, item_id=None, edit=False, error='', per=2):
     pos = 0
     if item_id:
         for i, r in enumerate(queue):
-            if r['item_id'] == int(item_id): pos = i; break
+            if r['item_id'] == _safe_int(item_id, -1): pos = i; break
     cur = queue[pos]; plan = cur.get('plan') or {}
     progress = (f"<p class=note>لسه للمراجعة: {len(queue)} · اتعتمد {approved} · اتساب {skipped}</p>")
     err_html = f"<div class=warn>{html.escape(error)}</div>" if error else ''
     if not edit:
-        per = 4 if int(per or 2) == 4 else 2
+        per = 4 if _safe_int(per, 2) == 4 else 2
         switcher = ('<div class=seg>'
                     f'<a class="{"on" if per == 2 else ""}" href="/review?per=2">موديلين</a>'
                     f'<a class="{"on" if per == 4 else ""}" href="/review?per=4">أربعة</a></div>')
@@ -667,6 +779,10 @@ def render_review(conn, item_id=None, edit=False, error='', per=2):
     sub_opts = ('' if _valid_sub else '<option value="" selected>اختار النوع المعتمد بنفسك</option>') + ''.join(f"<option value=\"{html.escape(str(x or ''))}\" {'selected' if plan.get('subcategory') == x else ''}>{html.escape(str(x or 'بدون نوع'))}</option>"
                        for v in CATEGORIES.values() for x in v[1])
     ack_html = ''
+    _unused = [r.get('index') for r in plan.get('photo_report') or [] if r.get('status') == 'مش مستخدمة']
+    if _unused:
+        ack_html += ("<label class=note><input type=checkbox name=ack_unused_photos value=1> "
+                     "راجعت الصور غير المستخدمة (" + '، '.join(map(str, _unused)) + ") واستبعدتها بقراري، مش هتترفع</label>")
     if plan.get('photo_selection_required'):
         ack_html += "<label class=note><input type=checkbox name=photo_selection_confirmed value=1> أنا اخترت صور الدهب بنفسي (المعلّم عليها «شيل» مش هتترفع)</label>"
     if plan.get('layer_review_required'):
@@ -718,10 +834,33 @@ def _multipart_file(raw, ctype):
             return body[:-2] if body.endswith(b'\r\n') else body
     return None
 
-def make_handler(conn, db_path=DB_PATH):
+def make_handler(conn, db_path=DB_PATH, login_state=None):
+    # login_state=None is the unit-test seam only: serve() (the sole
+    # production entry) always passes a fresh LoginState, so the real
+    # UI never serves a page without the device cookie.
     db_path_global[0] = db_path
     class H(BaseHTTPRequestHandler):
+        server_version = 'Shoozy'; sys_version = ''
+        timeout = 30  # a stalled local client cannot pin a thread forever
         def log_message(self, *a): pass
+        def _security_headers(self, cache='no-store'):
+            self.send_header('Content-Security-Policy', CSP)
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('X-Frame-Options', 'DENY')
+            # same-origin, not no-referrer: Chrome serialises Origin as
+            # 'null' on form POSTs under no-referrer, which our own CSRF
+            # check then rejects. same-origin still leaks nothing outside.
+            self.send_header('Referrer-Policy', 'same-origin')
+            self.send_header('Cache-Control', cache)
+        def _redirect(self, back):
+            # Local paths only: '//evil.example' or a backslash/control char
+            # in Referer must never become an off-site Location.
+            back = str(back or '/')
+            if (not back.startswith('/') or back.startswith('//')
+                    or '\\' in back or any(ord(c) < 32 for c in back)):
+                back = '/'
+            self.send_response(303); self._security_headers()
+            self.send_header('Location', back); self.end_headers()
         def _allowed(self, post):
             # Local-only server: refuse foreign Host (DNS rebinding) and cross-site POSTs (CSRF from other web pages)
             host = (self.headers.get('Host') or '').rsplit(':', 1)[0].strip('[]').lower()
@@ -742,16 +881,62 @@ def make_handler(conn, db_path=DB_PATH):
         def do_POST(self): self._run(self._do_POST, True)
         def send_html(self, body, code=200):
             data = body.encode(); self.send_response(code)
-            self.send_header('Content-Type', 'text/html; charset=utf-8'); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self._security_headers()  # pages carry the token + merchant prices: never cached
+            self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+        def _authed(self):
+            return login_state is None or login_state.cookie_valid(
+                _cookie_from_header(self.headers.get('Cookie', '')))
+        def _login_refused(self):
+            # No code, no write token, no program data on this page.
+            self.send_html(
+                f"<html lang=ar dir=rtl><meta charset=utf-8>"
+                f"<meta name=viewport content=\"width=device-width,initial-scale=1\">"
+                f"<style>{CSS}</style><h3>افتح البرنامج من رابط الدخول</h3>"
+                "<p class=note>الصفحة دي مش بتتفتح مباشرة. افتح اختصار "
+                "البرنامج اللي بيفتح رابط الدخول، أو الرابط المطبوع في "
+                "ترمكس عند تشغيل البرنامج، مرة واحدة بس وبعدها الاختصار "
+                "العادي هيشتغل على طول من غير أي خطوة.</p></html>", 403)
+        def _do_login(self):
+            if login_state is None:
+                self._redirect('/'); return
+            q = {k: v[0] for k, v in
+                 parse_qs(urlparse(self.path).query).items()}
+            cookie = None
+            try: cookie = login_state.try_login(q.get('code') or '')
+            except Exception: cookie = None
+            if cookie:
+                self.send_response(303); self._security_headers()
+                self.send_header('Location', '/')
+                self.send_header(
+                    'Set-Cookie',
+                    f'{COOKIE_NAME}={cookie}; Path=/; HttpOnly; '
+                    f'SameSite=Strict; Max-Age={COOKIE_MAX_AGE}')
+                self.send_header('Content-Length', '0'); self.end_headers()
+                return
+            if self._authed():
+                # Stale/consumed link tapped again while already logged
+                # in: harmless, just go home.
+                self._redirect('/'); return
+            self._login_refused()
         def _do_GET(self, conn):
             path = urlparse(self.path).path
+            if path == '/login':
+                self._do_login(); return
+            if not self._authed():
+                self._login_refused(); return
+            # A foreign web page must not pull thumbs/status cross-site
+            # (Sec-Fetch-Site is sent by real browsers; absent = local app).
+            if path.startswith(('/thumb/', '/pthumb/')) or path in ('/sync-status', '/manifest.json'):
+                if (self.headers.get('Sec-Fetch-Site') or '').lower() in ('cross-site', 'same-site'):
+                    self.send_html('<meta charset=utf-8>ممنوع', 403); return
             if path == '/sync-status':
                 c2 = connect(db_path)
                 try: payload = sync_status(c2)
                 finally: c2.close()
                 data = json.dumps(payload, ensure_ascii=False).encode()
                 self.send_response(200); self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(data)))
+                self._security_headers(); self.send_header('Content-Length', str(len(data)))
                 self.end_headers(); self.wfile.write(data); return
             if path == '/review':
                 q0 = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
@@ -783,8 +968,8 @@ def make_handler(conn, db_path=DB_PATH):
                     img = (f"<a href='{link}' target=_blank rel=noopener><img loading=lazy src='/thumb/{r['item_id']}' alt=''></a>"
                            if r.get('thumb') else f"<a class=noimg href='{link}' target=_blank rel=noopener>افتح البوست</a>")
                     return (f"<div class=upcard>{img}<div><b>{html.escape(str(r.get('code') or 'بدون كود'))}</b> "
-                            f"<span class='badge {_badge_cls.get(r['status'], '')}'>{labels.get(r['status'], r['status'])}</span>"
-                            + (f"<br><a href='{html.escape(r['product_url'])}' target=_blank>رابط المنتج</a>" if r.get('product_url') else '')
+                            f"<span class='badge {_badge_cls.get(r['status'], '')}'>{_esc(labels.get(r['status'], r['status']))}</span>"
+                            + (f"<br><a href='{_esc(_safe_url(r['product_url']))}' target=_blank rel=noopener>رابط المنتج</a>" if _safe_url(r.get('product_url')) else '')
                             + (f"<br><span class=blocked>{html.escape(r['error'])}</span>" if r.get('error') else '')
                             + merchant_text(r) + _release_btn(r) + "</div></div>")
                 stats = ''.join(f"<div class=stat><b>{cnt.get(k, 0)}</b><span>{v}</span></div>"
@@ -794,62 +979,91 @@ def make_handler(conn, db_path=DB_PATH):
                                + (body or '<p>لسه مفيش رفع</p>') + "</div></body></html>"); return
             if path == '/manifest.json':
                 data = json.dumps({"name": "شوزي", "short_name": "شوزي", "start_url": "/", "display": "standalone", "background_color": "#F5F8FC", "theme_color": "#2459A6", "icons": []}).encode()
-                self.send_response(200); self.send_header('Content-Type', 'application/manifest+json'); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data); return
+                self.send_response(200); self.send_header('Content-Type', 'application/manifest+json')
+                self._security_headers(); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data); return
             if path.startswith('/pthumb/'):
                 try:
-                    _, _, iid, mid = path.split('/')[:4]
-                    row = conn.execute('SELECT thumb,full_path FROM photos WHERE item_id=? AND msg_id=?', (int(iid), int(mid))).fetchone()
+                    _m = re.fullmatch(r'/pthumb/(\d+)/(\d+)', path)
+                    row = conn.execute('SELECT thumb,full_path FROM photos WHERE item_id=? AND msg_id=?',
+                                       (int(_m.group(1)), int(_m.group(2)))).fetchone() if _m else None
                     data = b''
-                    if row and row[0] and Path(row[0]).exists():
-                        data = Path(row[0]).read_bytes()
-                    elif row and row[1] and Path(row[1]).exists():
+                    _tp = _safe_media_path(db_path, row[0]) if row else None
+                    _fp = _safe_media_path(db_path, row[1]) if row else None
+                    if _tp:
+                        data = _tp.read_bytes()
+                    elif _fp:
                         # Legacy original already on phone: shrink locally
                         # for display; never send the full file to review.
                         from PIL import Image
-                        with Image.open(row[1]) as _im:
+                        with Image.open(_fp) as _im:
                             _im = _im.convert('RGB'); _im.thumbnail((320, 320))
                             _buf = io.BytesIO(); _im.save(_buf, 'JPEG', quality=75)
                             data = _buf.getvalue()
                 except Exception: data = b''
                 self.send_response(200 if data else 404); self.send_header('Content-Type', 'image/jpeg')
-                self.send_header('Cache-Control', 'public, max-age=86400' if data else 'no-store')
+                self._security_headers('private, max-age=86400' if data else 'no-store')
                 self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data); return
-            if path == '/photos':
-                q0 = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
-                iid = int(q0.get('id') or 0)
-                it = conn.execute('SELECT * FROM items WHERE id=?', (iid,)).fetchone()
-                phs = list(conn.execute('SELECT msg_id,thumb FROM photos WHERE item_id=? ORDER BY msg_id', (iid,)))
-                cells = ''.join(f"<div class=card><img loading=lazy src='/pthumb/{iid}/{r['msg_id']}' alt=''>"
-                                + f"<br><b>صورة رقم {n}</b></div>" for n, r in enumerate(phs, 1))
-                self.send_html(_head(conn, 'discounts') + f"<h3>صور {html.escape(str((it['code'] if it else '') or 'الموديل'))}</h3><p class=hint>اكتب رقم صورة اللون المتاح في خانة الموديل (أو أكتر: 1,3)</p>"
-                               + (merchant_text(dict(it)) if it else '')
-                               + f"<div class=grid>{cells or '<p>لسه ما فيش معاينة للصور — حدّث القناة</p>'}</div></body></html>"); return
             if path.startswith('/thumb/'):
                 try:
-                    row = conn.execute('SELECT COALESCE(NULLIF(thumb,\'\'),(SELECT ph.thumb FROM photos ph WHERE ph.item_id=items.id AND ph.thumb IS NOT NULL ORDER BY ph.msg_id LIMIT 1)) FROM items WHERE id=?', (int(path.split('/')[2]),)).fetchone()
-                    data = Path(row[0]).read_bytes() if row and row[0] else b''
+                    _m = re.fullmatch(r'/thumb/(\d+)', path)
+                    row = conn.execute('SELECT COALESCE(NULLIF(thumb,\'\'),(SELECT ph.thumb FROM photos ph WHERE ph.item_id=items.id AND ph.thumb IS NOT NULL ORDER BY ph.msg_id LIMIT 1)) FROM items WHERE id=?',
+                                       (int(_m.group(1)),)).fetchone() if _m else None
+                    _tp = _safe_media_path(db_path, row[0]) if row else None
+                    data = _tp.read_bytes() if _tp else b''
                 except Exception: data = b''
                 self.send_response(200 if data else 404); self.send_header('Content-Type', 'image/jpeg')
                 # Never cache a missing thumb: after repair the browser
                 # must ask again instead of keeping the blank for a day.
-                self.send_header('Cache-Control', 'public, max-age=86400' if data else 'no-store')
+                self._security_headers('private, max-age=86400' if data else 'no-store')
                 self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data); return
             if path in ('/export', '/export.zip'):
                 # One daily route only: approved models are imported by the
                 # program as one ZIP from review/upload-status. No manual
                 # download route remains in the UI.
-                self.send_response(303); self.send_header('Location', '/upload-status'); self.end_headers(); return
+                self._redirect('/upload-status'); return
+            if path != '/':
+                self.send_html('<meta charset=utf-8>الصفحة مش موجودة — <a href=/>رجوع</a>', 404); return
             q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
             self.send_html(render(conn, q.get('cat'), q.get('tab', 'index'), q))
         def _do_POST(self, conn):
-            path = urlparse(self.path).path; n = int(self.headers.get('Content-Length', 0)); raw = self.rfile.read(n)
-            _form0 = parse_qs(raw.decode(errors='ignore')) if b'=' in raw[:200000] else {}
+            path = urlparse(self.path).path
+            if not self._authed():
+                # Writes need the device cookie AND (below, unchanged)
+                # the per-boot write token from the page.
+                self.close_connection = True
+                self.send_html('<meta charset=utf-8>ممنوع — افتح البرنامج من رابط الدخول الأول', 403); return
+            try: n = int(self.headers.get('Content-Length', 0))
+            except Exception: n = -1
+            if n < 0 or n > MAX_POST_BYTES:
+                # Drain a bounded oversize body (discarding, never storing)
+                # so the client reliably receives the 413 instead of a reset.
+                if 0 < n <= 64 * 1024 * 1024:
+                    try:
+                        left = n
+                        while left > 0:
+                            chunk = self.rfile.read(min(left, 65536))
+                            if not chunk: break
+                            left -= len(chunk)
+                    except Exception: pass
+                self.close_connection = True
+                self.send_html('<meta charset=utf-8>الطلب كبير أو فاسد — ارجع وحاول تاني', 413); return
+            raw = self.rfile.read(n)
+            # keep_blank_values: an emptied colour-name box must stay in
+            # place (track 2), never shift names onto the next photo.
+            _form0 = parse_qs(raw.decode(errors='ignore'), keep_blank_values=True) if b'=' in raw[:200000] else {}
             _tok = (_form0.get('_token') or [''])[0] or self.headers.get('X-Shoozy-Token','')
             if not _tok:
                 _m=re.search(rb'name="_token"\r\n\r\n([^\r\n]+)',raw); _tok=_m.group(1).decode() if _m else ''
             _want = _local_token(db_path) if db_path != ':memory:' else 'test-token'
             if not secrets.compare_digest(str(_tok), str(_want)):
                 self.send_html('<meta charset=utf-8>ممنوع — افتح الصفحة من البرنامج نفسه', 403); return
+            if path not in ('/update-stop', '/update', '/image-search', '/settings/test-keys',
+                            '/ai-compare', '/program-update-check', '/program-update-apply',
+                            '/settings', '/export-release', '/export-retry', '/upload-retry',
+                            '/review-upload', '/review-reanalyze', '/review-action',
+                            '/review-save', '/done',
+                            '/settings/restore-backup'):
+                self.send_html('<meta charset=utf-8>الصفحة مش موجودة — <a href=/>رجوع</a>', 404); return
             if path == '/update-stop':
                 st = sync_status(conn)
                 if st.get('status') in ('running', 'stopping') and not st.get('stale'):
@@ -860,9 +1074,9 @@ def make_handler(conn, db_path=DB_PATH):
                                       messages=st.get('messages') or 0)
                 ref = urlparse(self.headers.get('Referer') or '/')
                 back = (ref.path or '/') + (('?' + ref.query) if ref.query else '')
-                self.send_response(303); self.send_header('Location', back); self.end_headers(); return
+                self._redirect(back); return
             if path == '/update':
-                form_u = parse_qs(raw.decode())
+                form_u = parse_qs(raw.decode(errors='ignore'), keep_blank_values=True)
                 scope = (form_u.get('scope') or ['all'])[0]
                 try: days = int((form_u.get('selected_days' if scope=='selected' else 'all_days') or form_u.get('days') or [''])[0])
                 except Exception: days = 0
@@ -880,14 +1094,14 @@ def make_handler(conn, db_path=DB_PATH):
                     subprocess.Popen(cmd, cwd=str(Path(__file__).resolve().parent.parent), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                 ref = urlparse(self.headers.get('Referer') or '/')
                 back = (ref.path or '/') + (('?' + ref.query) if ref.query else '')
-                self.send_response(303); self.send_header('Location', back); self.end_headers(); return
+                self._redirect(back); return
             if path == '/image-search':
                 h = dhash_bytes(_multipart_file(raw, self.headers.get('Content-Type'))) if _multipart_file(raw, self.headers.get('Content-Type')) else None
                 rows = image_search(conn, h, 5)
                 cards = ''.join(search_card(it, f"<span class=tag>{it['match']}</span>") for it in rows)
                 note = '<p class=note>مفيش تطابق قوي: غالبًا الصورة دي مش من اللي نزّلته الفترة دي.</p>' if rows and rows[0]['distance'] > 0.18 * 256 else ''
                 self.send_html(_head(conn, 'more') + f"<h3>أقرب نتائج للصورة</h3>{note}{cards or '<p>لا نتائج (حدّث القنوات أولًا)</p>'}</body></html>"); return
-            form = parse_qs(raw.decode())
+            form = parse_qs(raw.decode(errors='ignore'), keep_blank_values=True)
             if path == '/settings/test-keys':
                 overrides = {k: (form.get(k) or [''])[0] for k in
                              ('gemini_key', 'openrouter_key', 'zai_key', 'mistral_key',
@@ -961,6 +1175,26 @@ def make_handler(conn, db_path=DB_PATH):
                 except Exception as e:
                     self.send_html(f"<html lang=ar dir=rtl><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><style>{CSS}</style><h3>التحديث ما تمش</h3><p class=warn>{html.escape(str(e))}</p><p class=hint>البرنامج القديم زي ما هو وبياناتك ما اتلمستش.</p><a href=/>رجوع</a></html>", 400)
                 return
+            if path == '/settings/restore-backup':
+                if (form.get('confirm_restore') or [''])[0] != '1':
+                    self.send_html(f"<html lang=ar dir=rtl><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><style>{CSS}</style><h3>الاستعادة ما تمتش</h3><p class=warn>علّم على خانة التأكيد الأول عشان الاستعادة تتم.</p><a href=/>رجوع</a></html>", 400); return
+                st = sync_status(conn)
+                if st.get('status') in ('running', 'stopping') and not st.get('stale'):
+                    self.send_html(f"<html lang=ar dir=rtl><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><style>{CSS}</style><h3>الاستعادة ما تمتش</h3><p class=warn>في تحديث قنوات شغال دلوقتي — استنى يخلص وبعدين استعيد.</p><a href=/>رجوع</a></html>", 400); return
+                try:
+                    running_jobs = conn.execute(
+                        "SELECT count(*) FROM jobs WHERE status='running'").fetchone()[0]
+                except Exception:
+                    running_jobs = 0
+                if running_jobs:
+                    self.send_html(f"<html lang=ar dir=rtl><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><style>{CSS}</style><h3>الاستعادة ما تمتش</h3><p class=warn>في مهام شغالة دلوقتي (تنزيل/رفع) — استنى تخلص وبعدين استعيد.</p><a href=/>رجوع</a></html>", 400); return
+                result = stage_restore((form.get('backup') or [''])[0], db_path)
+                if not result.get('ok'):
+                    self.send_html(f"<html lang=ar dir=rtl><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><style>{CSS}</style><h3>الاستعادة ما تمتش</h3><p class=warn>{html.escape(str(result.get('error')))}</p><p class=hint>قاعدة البيانات الحالية زي ما هي وما اتلمستش.</p><a href=/>رجوع</a></html>", 400); return
+                counts = result.get('counts') or {}
+                self.send_html(f"<html lang=ar dir=rtl><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><style>{CSS}</style><h3>اتجهزت الاستعادة ✓</h3><p class=note>النسخة {html.escape(str(result.get('source')))} ({counts.get('items', '؟')} موديل) هتتطبق والبرنامج بيعيد تشغيل نفسه دلوقتي، وقبلها هتتعمل نسخة من القاعدة الحالية. استنى ثواني وافتح الصفحة من جديد.</p><script>setTimeout(()=>location.href='/',6000)</script></html>")
+                threading.Timer(1.5, lambda: os._exit(0)).start()
+                return
             if path == '/settings':
                 vals = {k: (form.get(k) or [''])[0] for k in
                         ('ai_primary','ai_backup','ai_text_provider','ai_image_provider','ai_mode',
@@ -976,9 +1210,9 @@ def make_handler(conn, db_path=DB_PATH):
                 # file will not be imported. Item returns to manual review.
                 try: release_exported_item(conn, int((form.get('item_id') or [0])[0] or 0))
                 except Exception: pass
-                self.send_response(303); self.send_header('Location', '/review'); self.end_headers(); return
+                self._redirect('/review'); return
             if path == '/export-retry':
-                self.send_response(303); self.send_header('Location', '/upload-status'); self.end_headers(); return
+                self._redirect('/upload-status'); return
             if path == '/upload-retry':
                 # Retry by actual state: photos -> download+prep; held -> prep;
                 # failed approved plan -> upload; failed without plan -> prep.
@@ -991,12 +1225,12 @@ def make_handler(conn, db_path=DB_PATH):
                     queue_job(conn,'upload_approved',{})
                 try: _spawn_jobs()
                 except Exception: pass
-                self.send_response(303); self.send_header('Location', '/upload-status'); self.end_headers(); return
+                self._redirect('/upload-status'); return
             if path == '/review-upload':
                 queue_job(conn, 'upload_approved', {})
                 try: _spawn_jobs()
                 except Exception: pass
-                self.send_response(303); self.send_header('Location', '/upload-status'); self.end_headers(); return
+                self._redirect('/upload-status'); return
             if path == '/review-reanalyze':
                 iid = int((form.get('item_id') or [0])[0] or 0)
                 _q = [r['item_id'] for r in review_queue(conn)]
@@ -1007,9 +1241,7 @@ def make_handler(conn, db_path=DB_PATH):
                     except Exception: pass
                 msg = (f"بيعيد تحليل {len(ids)} موديل بالمفاتيح والإعدادات الحالية — استنى ثواني وحدّث الصفحة"
                        if ids else "مفيش موديلات في المراجعة لإعادة تحليلها")
-                self.send_response(303)
-                self.send_header('Location', f"/review?error={quote(msg)}")
-                self.end_headers(); return
+                self._redirect(f"/review?error={quote(msg)}"); return
             if path == '/review-action':
                 iid = int((form.get('item_id') or [0])[0] or 0)
                 action = (form.get('action') or [''])[0]
@@ -1018,16 +1250,14 @@ def make_handler(conn, db_path=DB_PATH):
                     elif action == 'skip': skip_item(conn, iid)
                     else: raise ValueError('اختيار غير معروف')
                 except Exception as e:
-                    self.send_response(303)
-                    self.send_header('Location', f"/review?id={iid}&error={quote(str(e))}")
-                    self.end_headers(); return
+                    self._redirect(f"/review?id={iid}&error={quote(str(e))}"); return
                 # Queue exhausted -> upload approved automatically; skipped stay pending.
                 counts = review_counts(conn)
                 if action == 'approve' and not counts.get('awaiting_review') and counts.get('approved'):
                     queue_job(conn, 'upload_approved', {})
                     try: _spawn_jobs()
                     except Exception: pass
-                self.send_response(303); self.send_header('Location', '/review'); self.end_headers(); return
+                self._redirect('/review'); return
             if path == '/review-save':
                 iid = int((form.get('item_id') or [0])[0] or 0)
                 queue = {r['item_id']: r for r in review_queue(conn)}
@@ -1038,6 +1268,12 @@ def make_handler(conn, db_path=DB_PATH):
                 removed = {int(x) for x in form.get('remove_photo', [])}
                 indexes = [int(x) for x in form.get('photo_index', [])]
                 names = form.get('color_name', []); csizes = form.get('color_sizes', [])
+                # Colour name/sizes are bound to the photo id, never to
+                # slot order: a blank name cannot shift onto another photo.
+                def _field(prefix, idx, legacy, n):
+                    v = form.get(f'{prefix}_{idx}')
+                    if v is not None: return v[0] if v else ''
+                    return legacy[n] if n < len(legacy) else ''
                 # gold/watches: several photos share one null colour; keep
                 # them grouped unless the user removed individual photos.
                 if plan.get('category') in ('gold', 'watches'):
@@ -1047,14 +1283,15 @@ def make_handler(conn, db_path=DB_PATH):
                     colors = []
                     for n, idx in enumerate(indexes):
                         if idx in removed: continue
-                        sz = sizes_from_text(csizes[n] if n < len(csizes) else '')
-                        colors.append({'name': (names[n].strip() if n < len(names) else ''),
+                        sz = sizes_from_text(_field('color_sizes', idx, csizes, n))
+                        colors.append({'name': _field('color_name', idx, names, n).strip(),
                                        'photo_index': idx, 'photo_indexes': [idx], 'sizes': sz})
                 cat = (form.get('category') or [plan.get('category')])[0]
                 if cat not in CATEGORIES: cat = plan.get('category')
                 sub = (form.get('subcategory') or [''])[0] or None
                 if sub not in CATEGORIES[cat][1]:
                     sub = None  # never silently convert to the first type; approval stays blocked
+                if (form.get('ack_unused_photos') or [''])[0] == '1': plan['ack_unused_photos'] = True
                 if (form.get('photo_selection_confirmed') or [''])[0] == '1': plan['photo_selection_confirmed'] = True
                 if (form.get('ack_multi_price') or [''])[0] == '1': plan['ack_multi_price'] = True
                 if (form.get('ack_layer_disagreement') or [''])[0] == '1': plan['ack_layer_disagreement'] = True
@@ -1073,31 +1310,8 @@ def make_handler(conn, db_path=DB_PATH):
                 try:
                     save_review_edit(conn, iid, plan, price)
                 except Exception as e:
-                    self.send_response(303)
-                    self.send_header('Location', f"/review?id={iid}&edit=1&error={quote(str(e))}")
-                    self.end_headers(); return
-                self.send_response(303); self.send_header('Location', f'/review?id={iid}'); self.end_headers(); return
-            if path == '/discount-done':
-                picked = []; skipped = []
-                for pid in form.get('pick', []):
-                    row = conn.execute('SELECT * FROM items WHERE id=?', (int(pid),)).fetchone()
-                    if not row: continue
-                    try: final = float((form.get(f'final_price_{pid}') or [''])[0])
-                    except Exception: final = 0
-                    if final <= 0:
-                        skipped.append(f"{row['code'] or pid}: اكتب سعر البيع النهائي"); continue
-                    chosen = photo_ids_by_ordinal(conn, int(pid), (form.get(f'photo_{pid}') or [''])[0])
-                    try:
-                        pick(conn, int(pid), final, target='facebook', profit=None, sizes_text=(form.get(f'sizes_{pid}') or [''])[0], chosen_photos=chosen, label=bool(form.get(f'label_{pid}')))
-                    except ValueError as e:
-                        skipped.append(f"{row['code'] or pid}: {e}"); continue
-                    picked.append(int(pid))
-                if picked:
-                    queue_job(conn, 'download_full', {'item_ids': picked})
-                    try: _spawn_jobs()
-                    except Exception: pass
-                sk = f"<p>اتجاهلوا/اتحجبوا: {html.escape('، '.join(skipped))}</p>" if skipped else ''
-                self.send_html(f"<html lang=ar dir=rtl><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><style>{CSS}</style><h3>اتسجل {len(picked)} موديل خصومات لفيسبوك فقط، والصور الأصلية المختارة بتتنزل في الخلفية وبتتحفظ في معرض الصور (مجلد Shoozy) بسعر البيع النهائي اللي كتبته</h3>{sk}<a href='/?tab=discounts'>رجوع</a></html>"); return
+                    self._redirect(f"/review?id={iid}&edit=1&error={quote(str(e))}"); return
+                self._redirect(f'/review?id={iid}'); return
             picked = []; blocked_picks = []
             for pid in form.get('pick', []):
                 try: price = float((form.get(f'price_{pid}') or [0])[0] or 0)
@@ -1116,9 +1330,46 @@ def make_handler(conn, db_path=DB_PATH):
     return H
 
 def serve(db_path=DB_PATH, port=8765):
+    # Track 5: recover an interrupted update / apply a staged restore
+    # before serving; track 1: rotate the local token on every start so a
+    # leaked token from an old page dies. Both, in that order.
+    try: recover_interrupted()
+    except Exception: pass
+    # Apply a staged restore only when no scheduler instance is running
+    # (normally UI+scheduler are one process and scheduler already did).
+    try:
+        import fcntl as _fcntl
+        _lockp = Path(db_path).parent / "run.lock"; _lockp.parent.mkdir(parents=True, exist_ok=True)
+        _lf = open(_lockp, "w")
+        try:
+            _fcntl.flock(_lf, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            apply_pending_restore(db_path)
+            _fcntl.flock(_lf, _fcntl.LOCK_UN)
+        except BlockingIOError:
+            pass
+        _lf.close()
+    except Exception: pass
+    try: rotate_local_token(db_path)
+    except Exception: pass
     conn = db(db_path); repair(conn)
     try: rehash_all(conn)
     except Exception: pass
     conn.close()
-    srv = ThreadingHTTPServer(('127.0.0.1', port), make_handler(None, db_path)); srv.daemon_threads = True; srv.serve_forever()
+    srv, login_state = _make_server(db_path, port)
+    # Printed locally only (Termux screen / data/run.log) and written
+    # to data/login-link.txt for the one-tap shortcut (termux/open.sh).
+    print(f'رابط دخول البرنامج (مرة واحدة): {login_state.link}', flush=True)
+    print('افتحه مرة واحدة وبعدها اختصار البرنامج العادي يشتغل على طول',
+          flush=True)
+    srv.serve_forever()
+
+def _make_server(db_path=DB_PATH, port=8765):
+    """Production server: always behind a fresh one-time login link."""
+    login_state = make_login_state(db_path, port or 8765)
+    srv = ThreadingHTTPServer(
+        ('127.0.0.1', port), make_handler(None, db_path, login_state))
+    srv.daemon_threads = True
+    if srv.server_address[1] != login_state.port:
+        login_state.set_port(srv.server_address[1])
+    return srv, login_state
 if __name__ == '__main__': serve()

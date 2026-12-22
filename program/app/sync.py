@@ -8,27 +8,13 @@ import asyncio, fcntl, json, os, re, sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from app.core import DB_PATH, db, ingest, channel_section, cleanup, cleanup_full, rehash_all, get_setting, set_setting, dhash_image, set_sync_progress, retention_days, clear_sync_cancel, sync_cancel_requested, normalize_thumb, thumb_dimensions, THUMB_TARGET_PX, THUMB_MIN_CLEAR_PX, is_original_photo
-from app.telegram_reader import PREVIEW_FOLDERS, folder_channels, dialog_scan, group_messages, tiny_thumb, tiny_thumb_options, tiny_thumb_cost, MAX_TINY_THUMB_BYTES
-from app.core import men_kids, burn_group_reason, exclusion_reason
+from app.telegram_reader import FOLDERS, folder_channels, dialog_scan, group_messages, tiny_thumb, tiny_thumb_options, tiny_thumb_cost, MAX_TINY_THUMB_BYTES
+from app.core import men_kids, exclusion_reason
 from app.reliability import (ensure_reliability_schema, claim_job, complete_job, fail_job,
                              due_jobs, record_channel_success, record_channel_failure,
                              failed_channel_ids, backup_database)
 MENKIDS_CHANNELS = ("FOOT WEAR PRADA MEN & KIDS", "JESSY kids&mens", "QUEEN KIDS&MEN")
 MAX_MESSAGES_PER_CHANNEL = 5000
-MAX_DISCOUNT_THUMBS = 12
-def label_discount_photo(src, out, size_text, price_egp):
-    """Write available size + final selling price exactly as entered."""
-    from PIL import Image, ImageDraw, ImageFont
-    img = Image.open(src).convert("RGB"); draw = ImageDraw.Draw(img)
-    price = str(int(price_egp)) if float(price_egp).is_integer() else str(price_egp)
-    label = f"{size_text}  |  {price} EGP" if size_text else f"{price} EGP"
-    try: font = ImageFont.truetype(str(Path(__file__).resolve().parent.parent/"assets"/"font.ttf"), max(28, img.width // 18))
-    except Exception: font = ImageFont.load_default()
-    bbox = draw.textbbox((0, 0), label, font=font)
-    w, h = bbox[2] - bbox[0] + 24, bbox[3] - bbox[1] + 16
-    draw.rectangle([10, 10, 10 + w, 10 + h], fill=(200, 0, 0))
-    draw.text((22, 18), label, fill=(255, 255, 255), font=font)
-    img.save(out, quality=90); return out
 
 
 def _thumb_resize(path, max_px=THUMB_TARGET_PX):
@@ -93,7 +79,7 @@ async def _download_thumb(client, msg, dest, force=False):
     Telegram has no 200px size, so this asks only for its capped
     'm' (~320px) sample — or 's' (~100px) when that is all there
     is — never the blurry stripped preview and never x/y/full
-    (that burned ~2GB). The result is shrunk locally to 200px.
+    (that cost ~2GB). The result is shrunk locally to 200px.
     force=True re-downloads over an existing smaller thumb (the
     one-time 200px upgrade) via a temp file, so a failure keeps
     the old picture instead of blanking the card."""
@@ -200,7 +186,10 @@ async def _repair_missing_thumbs(client, conn, entities, thumbs, cutoff,
     rows = conn.execute(
         "SELECT i.id,i.channel_id,i.msg_id,i.grouped_id,i.photo_count,i.thumb,"
         "i.thumb_attempts,i.thumb_tried_at,i.posted_at FROM items i "
-        "WHERE i.posted_at>=? AND i.status!='ignored' AND (i.photo_count>0 "
+        "WHERE i.posted_at>=? AND i.status NOT IN ('ignored','alert') "
+        "AND COALESCE(i.section,CASE i.category WHEN 'shoes' THEN 'shoes_main' "
+        "ELSE i.category END) IN ('shoes_main','bags','gold') "
+        "AND (i.photo_count>0 "
         "OR i.grouped_id IS NOT NULL OR EXISTS(SELECT 1 FROM photos p WHERE p.item_id=i.id)) "
         "ORDER BY i.posted_at DESC,i.id DESC", (cutoff.isoformat(),)).fetchall()
     photos_by_item = {}
@@ -434,15 +423,15 @@ async def sync_once(db_path=DB_PATH, days=None, channel_ids=None, jobs_only=Fals
     try:
         await client.connect(); check_stop()
         if not await client.is_user_authorized(): raise RuntimeError("جلسة تليجرام مش مسجلة دخول — سجل من الإعدادات")
-        folders = await folder_channels(client, PREVIEW_FOLDERS); check_stop()
+        folders = await folder_channels(client, FOLDERS); check_stop()
         tops = {}
-        names, jard, entities = await dialog_scan(client, [c for v in folders.values() for c in v], tops=tops)
+        names, entities = await dialog_scan(client, [c for v in folders.values() for c in v], tops=tops)
         chosen = {}
         for folder, ids in folders.items():
+            if folder not in FOLDERS: continue
             for cid in ids:
-                if cid in chosen and folder != "جرد": continue
+                if cid in chosen: continue
                 chosen[cid] = folder
-        for cid in jard: chosen.setdefault(cid, "جرد")
         if channel_ids:
             wanted = {int(x) for x in channel_ids}
             chosen = {cid: folder for cid, folder in chosen.items() if cid in wanted}
@@ -458,10 +447,10 @@ async def sync_once(db_path=DB_PATH, days=None, channel_ids=None, jobs_only=Fals
             if idx and idx % 2 == 0 and conn.execute("SELECT 1 FROM jobs WHERE status IN ('pending','failed') AND kind='download_full' LIMIT 1").fetchone():
                 await process_jobs(client, conn, db_path, kinds=("download_thumbs", "download_full"))
             prog(phase="بيسحب القنوات", done=idx, total=total_ch,
-                 current=names.get(cid) or jard.get(cid) or "")
+                 current=names.get(cid) or "")
             try:
                 ent = entities.get(cid) or await asyncio.wait_for(client.get_entity(cid), 60)
-                name = names.get(cid) or jard.get(cid) or getattr(ent, "title", str(cid))
+                name = names.get(cid) or getattr(ent, "title", str(cid))
                 # Men/kids channels are NOT skipped silently: their posts are
                 # ingested as excluded with a visible reason (reviewable in
                 # search), never selectable, and never in the digest.
@@ -532,8 +521,6 @@ async def sync_once(db_path=DB_PATH, days=None, channel_ids=None, jobs_only=Fals
                 msg_by_id = {m.id: m for m in msgs}
                 want = {}
                 for model in models:
-                    if model.get("burn_alert") or burn_group_reason(model["text"],model["photo_count"],sec,name):
-                        continue  # alert only: no thumb/photo download at all
                     if exclusion_reason(model["text"],folder,sec,name,model["photo_count"],channel_id=cid):
                         continue  # excluded: stored with reason, no thumb download
                     have = conn.execute("SELECT thumb FROM items WHERE channel_id=? AND msg_id=?",
@@ -574,13 +561,10 @@ async def sync_once(db_path=DB_PATH, days=None, channel_ids=None, jobs_only=Fals
                     if _mi and _mi % 25 == 0:
                         prog(phase="بيسحب القنوات", done=idx, total=total_ch, current=name)
                     thumb, thumb_pmid = thumb_map.get(model["msg_id"], (None, None))
-                    folder_for_cat = "احذية" if sec.startswith("shoes") else folder
-                    is_new = ingest(conn, cid, model["msg_id"], model["text"], folder_for_cat, model["photo_count"], model["grouped_id"], thumb, model["date"].isoformat() if model.get("date") else None, sec,
+                    is_new = ingest(conn, cid, model["msg_id"], model["text"], folder, model["photo_count"], model["grouped_id"], thumb, model["date"].isoformat() if model.get("date") else None, sec,
                                     grouping_warning=model.get("grouping_warning"),photo_reasons=model.get("photo_reasons"),duplicate_of=model.get("duplicate_of"),channel_name=name)
-                    if is_new and not model.get("burn_alert"): stats["new"] += 1
+                    if is_new: stats["new"] += 1
                     item = conn.execute("SELECT id,status FROM items WHERE channel_id=? AND msg_id=?", (cid, model["msg_id"])).fetchone()
-                    if item and (model.get("burn_alert") or item[1]=="alert"):
-                        continue  # alert row only: no photo rows, no downloads
                     if item:
                         if model["msg_id"] in attempted_ids:
                             attempted_item_ids.add(item[0])
@@ -601,10 +585,6 @@ async def sync_once(db_path=DB_PATH, days=None, channel_ids=None, jobs_only=Fals
                             if cur and cur[0] and _thumb_msg_id(cur[0]) not in pmids:
                                 conn.execute("UPDATE items SET thumb=NULL,photo_hash=NULL WHERE id=?",
                                              (item[0],))
-                        if sec == "shoes_discounts":
-                            for pmid in pmids[:MAX_DISCOUNT_THUMBS]:
-                                if pmid in msg_by_id and not _valid_thumb(thumbs / f"{cid}_{pmid}.jpg", allow_shrink=True):
-                                    await _download_thumb(client, msg_by_id[pmid], thumbs / f"{cid}_{pmid}.jpg")
                         for pmid in pmids:
                             tpath = thumb if pmid == thumb_pmid else None
                             if tpath is None and _valid_thumb(thumbs / f"{cid}_{pmid}.jpg", allow_shrink=True):
@@ -633,7 +613,7 @@ async def sync_once(db_path=DB_PATH, days=None, channel_ids=None, jobs_only=Fals
                 _wait=getattr(e,"seconds",None)
                 _err=f"{type(e).__name__}"+(f" — انتظر {_wait} ثانية" if _wait else "")
                 stats["failed"].append({"id": cid, "error": _err})
-                try: record_channel_failure(conn,cid,names.get(cid) or jard.get(cid) or str(cid),_err)
+                try: record_channel_failure(conn,cid,names.get(cid) or str(cid),_err)
                 except Exception:pass
             prog(phase="بيسحب القنوات", done=idx + 1, total=total_ch, current="")
         check_stop()
@@ -687,32 +667,12 @@ async def sync_once(db_path=DB_PATH, days=None, channel_ids=None, jobs_only=Fals
         except Exception: pass
         conn.close(); lock_f.close()
 
-def _latin_label(text):
-    """Pillow cannot shape Arabic: keep digits/Latin/separators only for the text written on the photo."""
-    from app.core import norm
-    return re.sub(r"\s+", " ", re.sub(r"[^0-9A-Za-z\-:/ ,.*xX]", " ", norm(text or ""))).strip()
-
-def _media_scan(paths):
-    """Make copied photos appear in the phone gallery at once (needs the termux-api package)."""
-    try:
-        import subprocess
-        subprocess.run(["termux-media-scan", *map(str, paths)], capture_output=True, timeout=30)
-    except Exception:
-        pass
-
-def _chosen_msg_ids(pk):
-    ids = set()
-    try: ids |= {int(x) for x in json.loads(pk["chosen_photos"] or "[]")}
-    except Exception: pass
-    if pk["chosen_photo_msg_id"]: ids.add(int(pk["chosen_photo_msg_id"]))
-    return ids
-
 NET_KINDS = ("ai_upload", "upload_approved")   # need internet only, never the Telegram session
 
 async def process_jobs(client, conn, db_path=DB_PATH, kinds=None):
     """Queued work for picked models:
     download_thumbs - small review thumbnails for every photo of website picks (no originals yet)
-    download_full - originals after approval (exact approved photos) or discount chosen photos
+    download_full - originals after approval (exact approved photos only)
     ai_upload     - AI prep for MANUAL review only (process_picks never uploads)
     upload_approved - upload only models the user approved (صح) in review"""
     for _round in range(10):  # download_full then ai_upload queued behind it
@@ -724,6 +684,7 @@ async def process_jobs(client, conn, db_path=DB_PATH, kinds=None):
          if sync_cancel_requested(db_path): raise SyncCancelled()
          payload = {}
          evidence = ""
+         job_error = ""
          try:
              payload = json.loads(job["payload"] or "{}")
              if job["kind"] == "ai_upload":
@@ -789,8 +750,9 @@ async def process_jobs(client, conn, db_path=DB_PATH, kinds=None):
                      photo_rows = list(conn.execute("SELECT * FROM photos WHERE item_id=? ORDER BY msg_id", (item_id,)))
                      if not photo_rows:
                          raise RuntimeError(f"الموديل {item_id} بلا صور مسجلة — التنزيل لم يتم")
-                     pk = conn.execute("SELECT * FROM picks WHERE item_id=? AND target='facebook'", (item_id,)).fetchone()
-                     chosen = _chosen_msg_ids(pk) if pk else set()
+                     pk = conn.execute("SELECT target FROM picks WHERE item_id=?", (item_id,)).fetchone()
+                     if pk and pk[0] != 'website' and not payload.get("photo_msg_ids"):
+                         continue  # legacy non-website pick: job stays inert, data untouched
                      exact = {int(x) for x in (payload.get("photo_msg_ids") or [])}
                      if exact:
                          by_id = {ph["msg_id"]: ph for ph in photo_rows}
@@ -798,7 +760,7 @@ async def process_jobs(client, conn, db_path=DB_PATH, kinds=None):
                          if len(wanted) != len(exact):
                              raise RuntimeError("صورة معتمدة مش موجودة في بيانات الموديل — الرفع واقف")
                      else:
-                         wanted = [ph for ph in photo_rows if not (chosen and ph["msg_id"] not in chosen)]
+                         wanted = list(photo_rows)
                      sem = asyncio.Semaphore(4)
                      async def _grab(ph):
                          dest = dest_dir / f"{ph['msg_id']}.jpg"
@@ -822,21 +784,6 @@ async def process_jobs(client, conn, db_path=DB_PATH, kinds=None):
                      downloaded += sum(1 for ph in wanted if is_original_photo(dest_dir / f"{ph['msg_id']}.jpg", ph["thumb"]))
                      if wanted and downloaded < len(wanted):
                          raise RuntimeError(f"صور أصلية ناقصة: نزل {downloaded} من {len(wanted)} — الرفع واقف ومش هيستبدل صورة بصورة")
-                     # discount picks: copy to gallery, label size+final price if asked
-                     if pk:
-                         import shutil
-                         gallery = Path.home() / "storage" / "dcim" / "Shoozy"
-                         if not gallery.parent.exists(): gallery = Path(db_path).parent / "gallery"
-                         gallery.mkdir(parents=True, exist_ok=True); copied = []
-                         for ph in conn.execute("SELECT * FROM photos WHERE item_id=? ORDER BY msg_id", (item_id,)):
-                             if chosen and ph["msg_id"] not in chosen: continue
-                             src = ph["full_path"] or ph["thumb"]
-                             if not src or not Path(src).exists(): continue
-                             dest = gallery / f"discount-{item_id}-{ph['msg_id']}.jpg"; shutil.copyfile(src, dest)
-                             if pk["label"]:
-                                 label_discount_photo(dest, dest, _latin_label(pk["sizes_text"]), int(pk["website_price"]))
-                             copied.append(dest)
-                         if copied: _media_scan(copied)
                  evidence = f"downloaded_originals={downloaded}"
                  if payload.get("then_upload"):
                      from app.reliability import queue_job as _qj
@@ -861,9 +808,17 @@ async def process_jobs(client, conn, db_path=DB_PATH, kinds=None):
                      finally: c2.close()
                  _res = await asyncio.to_thread(_run)
                  evidence = json.dumps({k: len(v) for k, v in (_res or {}).items()}, ensure_ascii=False)
+                 _ai_failed = (_res or {}).get("ai_failed") or []
+                 if _ai_failed:
+                     # Prep finished but these models have NO AI analysis
+                     # (manual drafts, colours unconfirmed): the job must
+                     # not read as a clean «done» (21 Dec job 39 did).
+                     job_error = (f"التجهيز خلص بس {len(_ai_failed)} موديل بلا تحليل ذكاء "
+                                  f"(مسودة يدوية، الألوان غير مؤكدة) — "
+                                  + "؛ ".join(str(r) for _i, r in _ai_failed)[:350])
              else:
                  raise RuntimeError(f"نوع مهمة غير معروف: {job['kind']}")
-             if not complete_job(conn, job["id"], evidence or "completed"):
+             if not complete_job(conn, job["id"], evidence or "completed", error=job_error):
                  raise RuntimeError("إنجاز بلا دليل")
              progressed = True
          except SyncCancelled:

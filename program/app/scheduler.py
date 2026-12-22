@@ -98,6 +98,22 @@ def main():
     lock = acquire_lock()
     if lock is None:
         print("already running", flush=True); sys.exit(99)
+    # Repair a kill mid-update and apply a staged DB restore BEFORE any
+    # worker or the UI opens the database. After the lock, so a second
+    # wake-up process can never restore under the running instance.
+    try:
+        from app.updater import recover_interrupted
+        for action in recover_interrupted():
+            print("update recovery:", action, flush=True)
+    except Exception as e:
+        print("update recovery failed", type(e).__name__, flush=True)
+    try:
+        from app.reliability import apply_pending_restore
+        restored = apply_pending_restore(DB_PATH)
+        if restored is not None:
+            print("pending restore:", restored, flush=True)
+    except Exception as e:
+        print("pending restore failed", type(e).__name__, flush=True)
     from app.sync import sync_once
     threading.Thread(target=_ui_forever, daemon=True).start()
     threading.Thread(target=_net_jobs_forever, daemon=True).start()

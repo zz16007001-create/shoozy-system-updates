@@ -21,22 +21,16 @@
    "negative": "single generic price is not duplicated"
   },
   {
-   "id": "after_discount",
-   "rule": "X بدلا من Y and بعد الخصم X return X, never Y.",
+   "id": "final_price",
+   "rule": "X بدلا من Y and بعد الخصم X return X as the final/current price, never Y (merchant wording inside main-channel captions).",
    "positive": "250 بدلا من 350",
-   "negative": "السعر 350 alone is not after-discount"
+   "negative": "السعر 350 alone is not a final price"
   },
   {
    "id": "color_sizes",
-   "rule": "Inventory/discount colour lines map colour -> sizes, including one size.",
+   "rule": "Colour lines map colour -> sizes, including one size.",
    "positive": "بيج 37 38 39 / ابيض 38",
    "negative": "price/code numbers after colour segment are cut"
-  },
-  {
-   "id": "burn",
-   "rule": "Discount channels only, photo_count > 10 = burn alert; sizes are on photos, not price.",
-   "positive": "discount, 11 photos",
-   "negative": "main/inventory, 20 photos; discount, 10 photos"
   },
   {
    "id": "gold_short_price",

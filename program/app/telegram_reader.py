@@ -5,14 +5,10 @@ the existing acct17 session via tg.py get_client (session lock prevents
 concurrent use, which killed a session on 13 Dec)."""
 import asyncio, re, sys
 from datetime import timedelta
-from app.core import db, ingest, is_ad, parse_details, channel_kind, burn_group_reason, uniform_price_caption, normalize_code, same_code_ignoring_leading_zeros, newest_deficiency_warning
+from app.core import db, ingest, is_ad, parse_details, uniform_price_caption, normalize_code, same_code_ignoring_leading_zeros, newest_deficiency_warning
 
+# Main channels only: the three follow folders, nothing else is read.
 FOLDERS = ("احذية", "شنط", "دهب")
-# Telegram-preview sections also need the separate جرد folder: most jard
-# channels live there, not in احذية (only 5 of 15 shoes-jard channels do).
-PREVIEW_FOLDERS = ("احذية", "شنط", "دهب", "جرد")
-EXCLUDE = ("خصم","خصومات","حرق","حرق أسعار","سيل","sale","تصفيات","تصفية","عروض","جرد","مهرجان","تخفيضات","تنزيلات","مذبحة","مذبحه","سعر موحد","المتاح")
-def is_main(title): return channel_kind(title)=="main"
 
 MAX_TINY_THUMB_BYTES = 100000  # one cover only; detailed 320px samples can exceed 50KB
 MAX_TINY_THUMB_DIM = 320
@@ -99,7 +95,7 @@ def smallest_thumb(msg):
 #  * caption attached to one album photo, extra photo units after it
 #  * album where EACH photo carries its own caption/code
 #  * caption split over two texts (code/price, then colours/sizes),
-#    jard per-colour size texts after the main caption
+#    per-colour size texts after the main caption
 #  * emoji/ad/divider messages interleaved; ad photo with a price
 #  * text-only caption (sold out / no photo) before the next model
 #  * sync window starting/ending mid-model (photos in one sync,
@@ -143,8 +139,8 @@ def _is_continuation(text):
     has_colour = any(c in t.lower() for c in COLORS)
     return (has_sizes or has_colour) and len(words) <= 2
 
-def _is_after_discount_note(text):
-    """Standalone «السعر بعد الخصم 400» message (bags-jard pattern):
+def _is_final_price_note(text):
+    """Standalone «السعر بعد الخصم 400» message:
     the current price of the model whose caption came just before it,
     never a model of its own."""
     return bool(re.fullmatch(
@@ -153,7 +149,7 @@ def _is_after_discount_note(text):
 
 def _is_emoji_photo_caption(text):
     """Photo whose whole caption is emoji / a short Latin brand shout
-    («🤩❤️❤️», «PRADA🚀🔥», «✨» — the BARBIE jard+discount pattern).
+    («🤩❤️❤️», «PRADA🚀🔥», «✨»).
     It is a model photo, not an ad banner: dropping it left real
     models with zero photos (83 live photo-count diffs). Arabic ad
     text, digits, links and booking hints still count as ads."""
@@ -280,9 +276,9 @@ def group_messages(msgs, prior_direction=None, info=None, section=None, channel_
         caption = next((m for m in texts if _is_caption(m.message.strip(), section)), None)
         conts = [m for m in texts if m is not caption
                  and _is_continuation(m.message.strip())]
-        if (not photos and texts and _is_after_discount_note(texts[0].message)
+        if (not photos and texts and _is_final_price_note(texts[0].message)
                 and events and events[-1][0] == "caption"):
-            # «السعر بعد الخصم X» right after its caption (bags-jard):
+            # «السعر بعد الخصم X» right after its caption:
             # merge into that model so its price becomes X. A note
             # after a photo unit instead captions that photo (live
             # 30276/30277), so it falls through as its own caption.
@@ -484,11 +480,7 @@ def group_messages(msgs, prior_direction=None, info=None, section=None, channel_
         model["thumb_msg_id"] = uniq[0].id if uniq else None
         if uniq and getattr(uniq[0], "date", None):
             model["date"] = uniq[0].date
-        burn=burn_group_reason(model["text"], model["photo_count"], section, channel_name)
-        if burn:
-            model["burn_alert"]=True
-            model["grouping_warning"]=burn
-        elif uniform_price_caption(model["text"] or ""):
+        if uniform_price_caption(model["text"] or ""):
             model["grouping_warning"]="مجموعة سعر موحد: تفكيك صورة صورة وكود مطبوع قبل أي عرض/رفع"
     # Duplicate code inside one batch: exactly ONE selectable item. User
     # rule: the NEWEST copy is the selectable primary and older copies are
@@ -539,16 +531,13 @@ async def folder_channels(client, wanted=FOLDERS):
     return out
 
 async def dialog_channel_names(client, wanted_ids=()):
-    """One dialogs pass: names for wanted ids + every جرد-named channel
-    in ANY folder or none (folder lists alone miss e.g. HAVANA جرد).
-    Returns ({id:name} wanted, {id:name} jard)."""
-    wanted=set(wanted_ids); names={}; jard={}
+    """One dialogs pass: names for the wanted (main-folder) ids only."""
+    wanted=set(wanted_ids); names={}
     async for d in client.iter_dialogs():
         name=d.name or getattr(d.entity,"title","") or ""
         eid=getattr(d.entity,"id",None)
         if eid in wanted: names[eid]=name
-        if "جرد" in name and getattr(d,"is_channel",False): jard[eid]=name
-    return names,jard
+    return names
 
 async def resolve_entities(client, ids):
     """Fresh session has empty entity cache: bare channel_id -> ValueError.
@@ -561,6 +550,8 @@ async def resolve_entities(client, ids):
     return out
 
 async def read_channel(client, conn, channel_id, folder, limit=20, min_id=0):
+    if folder not in FOLDERS:
+        raise ValueError("قناة خارج فولدرات المتابعة (احذية/شنط/دهب) — البرنامج لا يتعامل معها")
     ent = await client.get_entity(channel_id)
     name = getattr(ent, "title", str(channel_id))
     conn.execute("INSERT OR IGNORE INTO channels(id,name,folder) VALUES(?,?,?)", (channel_id, name, folder)); conn.commit()
@@ -596,9 +587,9 @@ async def live_test(db_path=":memory:", per_folder_channels=1, limit=10):
 
 
 async def dialog_scan(client, wanted_ids=(), tops=None):
-    """ONE dialogs pass: names + every جرد channel + entities.
+    """ONE dialogs pass: names for wanted ids + channel entities.
     (Was two full passes over ~500 dialogs every sync — slow.)"""
-    wanted=set(wanted_ids); names={}; jard={}; entities={}
+    wanted=set(wanted_ids); names={}; entities={}
     async for d in client.iter_dialogs():
         name=d.name or getattr(d.entity,"title","") or ""
         eid=getattr(d.entity,"id",None)
@@ -610,9 +601,7 @@ async def dialog_scan(client, wanted_ids=(), tops=None):
             entities.setdefault(eid,d.entity)
             if tops is not None:
                 tops[eid]=int(getattr(getattr(d,"message",None),"id",0) or 0)
-        if "جرد" in name and getattr(d,"is_channel",False):
-            jard[eid]=name
-    return names,jard,entities
+    return names,entities
 
 
 def tiny_thumb_options(msg):

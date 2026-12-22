@@ -5,7 +5,13 @@ import hashlib, json, math, os, re, sqlite3, urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "6.3.2"
+def _program_version():
+    try:
+        return (Path(__file__).resolve().parent.parent / "VERSION").read_text(
+            encoding="utf-8").strip() or "0.0.0"
+    except Exception:
+        return "0.0.0"
+VERSION = _program_version()
 JOB_KINDS = ("download_thumbs", "download_full", "ai_upload", "upload_approved")
 TERMINAL_JOB = ("done", "dead")
 
@@ -88,13 +94,18 @@ def claim_job(conn, job_id, lease_seconds=900):
     conn.commit()
     return cur.rowcount == 1
 
-def complete_job(conn, job_id, evidence):
-    """Done only with evidence. Empty evidence is a failure, never done."""
+def complete_job(conn, job_id, evidence, error=""):
+    """Done only with evidence. Empty evidence is a failure, never done.
+    Finished WITH failures (e.g. AI prep left manual drafts): pass error=
+    and the job is recorded 'failed' with the Arabic summary + evidence,
+    never a silent 'done'. It is not re-queued automatically; the user
+    re-runs analysis from review when he chooses."""
     if evidence in (None, "", {}, []):
         fail_job(conn, job_id, "مهمة بلا دليل إنجاز", retryable=False)
         return False
-    conn.execute("UPDATE jobs SET status='done',error='',evidence=?,lease_until=NULL,next_attempt_at=NULL,updated_at=? WHERE id=?",
-                 (json.dumps(evidence, ensure_ascii=False, default=str)[:2000], now_iso(), job_id))
+    conn.execute("UPDATE jobs SET status=?,error=?,evidence=?,lease_until=NULL,next_attempt_at=NULL,updated_at=? WHERE id=?",
+                 ("failed" if error else "done", str(error or "")[:500],
+                  json.dumps(evidence, ensure_ascii=False, default=str)[:2000], now_iso(), job_id))
     conn.commit(); return True
 
 def fail_job(conn, job_id, error, retryable=True):
@@ -154,20 +165,28 @@ def failed_channel_ids(conn, since=None):
         return {r[0] for r in conn.execute("SELECT channel_id FROM channel_health WHERE consecutive_failures>0 AND last_error_at>=?", (since,))}
     return {r[0] for r in conn.execute("SELECT channel_id FROM channel_health WHERE consecutive_failures>0")}
 
+_REQUIRED_TABLES = {"items", "channels", "jobs", "picks", "settings", "photos"}
+
 def backup_database(db_path, keep=7):
     """Official SQLite online backup + integrity check + rotation."""
     src_path = Path(db_path)
     if str(db_path) == ":memory:" or not src_path.exists():
         return {"ok": False, "error": "لا قاعدة ملف للنسخ"}
     backup_dir = src_path.parent / "backups"; backup_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    # Microseconds: two backups in the same second used to collide on one
+    # name, the second silently overwriting the first.
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
     dest = backup_dir / f"fullpull-{stamp}.db"
-    src = sqlite3.connect(str(src_path)); dst = sqlite3.connect(str(dest))
     try:
-        src.backup(dst)
-        result = dst.execute("PRAGMA integrity_check").fetchone()[0]
-    finally:
-        dst.close(); src.close()
+        src = sqlite3.connect(str(src_path)); dst = sqlite3.connect(str(dest))
+        try:
+            src.backup(dst)
+            result = dst.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            dst.close(); src.close()
+    except Exception as e:
+        dest.unlink(missing_ok=True)
+        return {"ok": False, "error": f"تعذر النسخ الاحتياطي: {type(e).__name__}"}
     if result != "ok":
         dest.unlink(missing_ok=True)
         return {"ok": False, "error": f"فحص سلامة النسخة فشل: {result}"}
@@ -178,24 +197,119 @@ def backup_database(db_path, keep=7):
         old.unlink(missing_ok=True)
     return {"ok": True, "path": str(dest), "bytes": dest.stat().st_size, "integrity": result}
 
-def restore_database(backup_path, db_path):
-    """Restore into a temp file, verify, then atomically replace. Caller stops workers first."""
-    backup_path, db_path = Path(backup_path), Path(db_path)
-    tmp = db_path.with_suffix(".restore-tmp")
-    src = sqlite3.connect(str(backup_path)); dst = sqlite3.connect(str(tmp))
+def validate_backup(backup_path):
+    """Clean yes/no for a backup file: readable, integrity ok, all core
+    tables present. Never raises, never touches the live database."""
+    backup_path = Path(backup_path)
+    if not backup_path.exists():
+        return {"ok": False, "error": "ملف النسخة مش موجود"}
+    tmp = None
     try:
-        src.backup(dst)
-        result = dst.execute("PRAGMA integrity_check").fetchone()[0]
-        tables = {r[0] for r in dst.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    finally:
-        dst.close(); src.close()
-    if result != "ok" or not {"items", "channels", "jobs"}.issubset(tables):
+        # Open read-only via URI so a corrupt file cannot be 'repaired'
+        # in place or create wal sidecars next to the backup.
+        conn = sqlite3.connect(f"file:{backup_path}?mode=ro", uri=True)
+        try:
+            result = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            counts = {}
+            if _REQUIRED_TABLES.issubset(tables):
+                for t in ("items", "picks"):
+                    counts[t] = conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+        finally:
+            conn.close()
+    except Exception:
+        return {"ok": False, "error": "النسخة غير سليمة أو مش قاعدة بيانات"}
+    if result != "ok":
+        return {"ok": False, "error": "فحص سلامة النسخة فشل"}
+    missing = sorted(_REQUIRED_TABLES - tables)
+    if missing:
+        return {"ok": False, "error": "النسخة ناقصة جداول أساسية: " + "، ".join(missing)}
+    return {"ok": True, "integrity": result, "counts": counts,
+            "bytes": backup_path.stat().st_size}
+
+def list_backups(db_path):
+    backup_dir = Path(db_path).parent / "backups"
+    if not backup_dir.exists():
+        return []
+    out = []
+    for p in sorted(backup_dir.glob("fullpull-*.db"),
+                    key=lambda x: x.stat().st_mtime, reverse=True):
+        out.append({"name": p.name, "bytes": p.stat().st_size,
+                    "mtime": datetime.fromtimestamp(
+                        p.stat().st_mtime, timezone.utc).isoformat()})
+    return out
+
+def restore_database(backup_path, db_path):
+    """Restore into a temp file, verify, then atomically replace. Caller
+    stops workers first (the UI stages a pending restore that startup
+    applies before any worker starts). Refuses cleanly, never raises for
+    a corrupt/partial backup, and backs up the current DB first."""
+    backup_path, db_path = Path(backup_path), Path(db_path)
+    check = validate_backup(backup_path)
+    if not check["ok"]:
+        return check
+    tmp = db_path.with_suffix(".restore-tmp")
+    try:
+        src = sqlite3.connect(f"file:{backup_path}?mode=ro", uri=True)
+        dst = sqlite3.connect(str(tmp))
+        try:
+            src.backup(dst)
+            result = dst.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            dst.close(); src.close()
+    except Exception:
         tmp.unlink(missing_ok=True)
         return {"ok": False, "error": "النسخة غير سليمة أو ناقصة"}
+    if result != "ok":
+        tmp.unlink(missing_ok=True)
+        return {"ok": False, "error": "فحص سلامة النسخة فشل"}
     if db_path.exists():
         backup_database(db_path, keep=10)
+    # Stale WAL/SHM sidecars of the old DB must never replay onto the
+    # restored file (that corrupts it).
+    for suffix in ("-wal", "-shm"):
+        Path(str(db_path) + suffix).unlink(missing_ok=True)
     tmp.replace(db_path)
     return {"ok": True, "path": str(db_path), "integrity": result}
+
+def stage_restore(backup_name, db_path):
+    """Validate the chosen backup and stage it for startup to apply.
+    Only a plain file name inside data/backups is accepted."""
+    db_path = Path(db_path)
+    name = Path(str(backup_name or "")).name
+    if not name or name != str(backup_name).strip() or not name.endswith(".db"):
+        return {"ok": False, "error": "اختر نسخة احتياطية من القائمة"}
+    src = db_path.parent / "backups" / name
+    check = validate_backup(src)
+    if not check["ok"]:
+        return check
+    pending = db_path.parent / "restore-pending.db"
+    tmp = db_path.parent / ".restore-pending.tmp"
+    tmp.write_bytes(src.read_bytes())
+    os.replace(tmp, pending)
+    (db_path.parent / "restore-pending.json").write_text(
+        json.dumps({"source": name, "staged_at": now_iso()}), encoding="utf-8")
+    return {"ok": True, "source": name, "counts": check.get("counts", {})}
+
+def apply_pending_restore(db_path):
+    """Startup hook: apply a staged restore before workers/UI open the DB.
+    Idempotent across a kill (pending file removed only after success;
+    a failed pending file is renamed aside, live DB untouched)."""
+    db_path = Path(db_path)
+    pending = db_path.parent / "restore-pending.db"
+    if not pending.exists():
+        return None
+    result = restore_database(pending, db_path)
+    if result.get("ok"):
+        pending.unlink(missing_ok=True)
+        (db_path.parent / "restore-pending.json").unlink(missing_ok=True)
+    else:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        try: pending.replace(db_path.parent / f"restore-failed-{stamp}.db")
+        except Exception: pass
+        (db_path.parent / "restore-pending.json").unlink(missing_ok=True)
+    return result
 
 # ---------------------------------------------------------------- caption evidence
 def _evidence(text, match, value, kind):

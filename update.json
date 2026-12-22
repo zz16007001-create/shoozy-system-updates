@@ -1,133 +1,139 @@
 {
- "version": "6.3.4",
- "changes": [
-  "تكرار الكود: أحدث نسخة هي القابلة للاختيار والأقدم محجوبة، ولو الأحدث ناقصها سعر أو صور يظهر نقصها تحذيرًا في المراجعة والاعتماد محجوب لحد تأكيده",
-  "النسخ المحجوبة اللي أصلها اتمسح بمدة الحفظ بقت قابلة للاختيار تلقائيًا، والبيانات الحالية بتتصلح بعد التحديث من غير إعادة مزامنة",
-  "سبب ظاهر بالعربية لأي لون غير مؤكد أو مسودة يدوية بعد فشل تحليل الصور، والاعتماد محجوب لحد التأكيد في عدل",
-  "زر إعادة تحليل موديلات المراجعة كلها أو موديل واحد بالمفاتيح والإعدادات الحالية، من غير إعادة اختيار من القنوات",
-  "بياناتك وأسعارك ومصغراتك ومفاتيحك ما بتتلمسش، والمعتمد والمرفوع مش بيتعاد تحليله"
- ],
- "files": [
-  {
-   "path": "CHANGES-AR.md",
-   "size": 32746,
-   "sha256": "9494bdce2f8bc8d86120969198de66e5ea7defbeee78d295265f2a78413d6140"
-  },
-  {
-   "path": "README.md",
-   "size": 10918,
-   "sha256": "d0f27c93327a5df362e064e93af04dd02273aae91ac5b72b5b79c8a84bead7be"
-  },
-  {
-   "path": "TRIAL-AR.md",
-   "size": 4610,
-   "sha256": "e2aaee981d11c157d39f1a5ae1f779a1e53a5d87ab56995fc7345d29551c1331"
-  },
-  {
-   "path": "VERSION",
-   "size": 6,
-   "sha256": "9d499bb5a0abc064ae4fdfe3f1f49a70b432f1828c37383ae66f1553f513248c"
-  },
-  {
-   "path": "app/__init__.py",
-   "size": 0,
-   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-  },
-  {
-   "path": "app/ai_upload.py",
-   "size": 157174,
-   "sha256": "e217f9a8d04a55c5d675b4d70ecb357ad6992341be25f1b3fbccac4c53e2da05"
-  },
-  {
-   "path": "app/caption_profiles/channels.json",
-   "size": 197705,
-   "sha256": "94dead20ed4057a3be530fa562982f9f52654f5ef10c974216bd23258392bf11"
-  },
-  {
-   "path": "app/caption_profiles/families.json",
-   "size": 3375,
-   "sha256": "0768e04443a22e1d76b77e5ab2cbbbf98f13419b95401bf963e328a96552cf8f"
-  },
-  {
-   "path": "app/caption_profiles/general_rules.json",
-   "size": 2010,
-   "sha256": "d67717c3970cac1ec8905d6ebefaf70eac94b3fd67c59a4e695e84f0881b6f54"
-  },
-  {
-   "path": "app/caption_rules.py",
-   "size": 24586,
-   "sha256": "fdd992015514eb3fdfbd0723e58b67a985229b1f077ac8d522fd51a1221c39a7"
-  },
-  {
-   "path": "app/core.py",
-   "size": 108704,
-   "sha256": "a112986f2d61d88bd769f66439f6497d21b7eb2c641b69a418bc4f70b4b5b90e"
-  },
-  {
-   "path": "app/reliability.py",
-   "size": 16933,
-   "sha256": "647a1802caa9f7f83bb6a21eb7096264d3571eb222dc7519d9c678e1ec45bb8f"
-  },
-  {
-   "path": "app/scheduler.py",
-   "size": 6180,
-   "sha256": "6329aad2268861ab1e1d055aa961891a3cf352c86dc7a4684890413673524f2f"
-  },
-  {
-   "path": "app/sync.py",
-   "size": 52238,
-   "sha256": "59b79dd3ea6d172b1c79451b9f0d455daff8ee42f76a5fd1a8bddc73e05908e4"
-  },
-  {
-   "path": "app/telegram_reader.py",
-   "size": 33819,
-   "sha256": "8b53e66a3fe6d5201d77679f10e53b5a16cdeedfd935429c39b8d2b49da12c74"
-  },
-  {
-   "path": "app/tg_client.py",
-   "size": 2428,
-   "sha256": "683f90f264e5fb55344c4369696205912a2ae3e03ddcace6d5c02fa6ca8b5796"
-  },
-  {
-   "path": "app/ui.py",
-   "size": 99839,
-   "sha256": "5e3437c2764fc0a01271e2680a91be9fa3d2e9e6648b867b75b7895f3585d1bf"
-  },
-  {
-   "path": "app/updater.py",
-   "size": 8536,
-   "sha256": "9aa61222a9d41e8dbac485a40fda3064620f6a5514b08ce2b1b8c107fd76ba25"
-  },
-  {
-   "path": "termux/README-AR.md",
-   "size": 1226,
-   "sha256": "65b4d9e86371625b0ef1a00ee4f298e15a902b5add498429e898ca5694d380ca"
-  },
-  {
-   "path": "termux/boot.sh",
-   "size": 275,
-   "sha256": "986fc1827e2cd678c7e24465d051fb2abc225ef84bd1a44b9eedc3ba315824b7"
-  },
-  {
-   "path": "termux/install.sh",
-   "size": 1836,
-   "sha256": "f180615991c3c5695bd80a8d55ddde0f6ee787c1c1df262ebb7ecb4afed07a39"
-  },
-  {
-   "path": "termux/job.sh",
-   "size": 210,
-   "sha256": "b67a36847367415ea94c72cf5b0dd1148cb4744a26b047fe779a9381bd69797c"
-  },
-  {
-   "path": "termux/run.sh",
-   "size": 382,
-   "sha256": "686b808f3da2013946130a29bbc16e363ba429bf786b855202ba9ee1230f1fca"
-  },
-  {
-   "path": "ابدأ-من-هنا.md",
-   "size": 1206,
-   "sha256": "f9eed5897ac4c1d21becf25ad0f36d9b14a05b15c0ea1284ce355f51ca6a69d5"
-  }
- ],
- "total_size": 766942
+  "version": "6.4.0",
+  "changes": [
+    "قنوات أساسية فقط: احذية وشنط ودهب، وشيل الجرد والخصومات والحرق نهائيًا",
+    "كل الإصلاحات المعزولة: أمان الواجهة، بوابات المراجعة، احتياطي الذكاء، دقة بلا أخطاء صامتة",
+    "رابط دخول لمرة واحدة وتوقيع تحديث يرفض غير الموقّع",
+    "بياناتك ومفاتيحك ومصغراتك ما بتتلمسش، وصفوف الأقسام القديمة محفوظة مخفية"
+  ],
+  "files": [
+    {
+      "path": "CHANGES-AR.md",
+      "size": 33587,
+      "sha256": "61a7162e7060ffdf6573fad33d6f8828c3dac129b23b9ed4b5907f565dd9fbf0"
+    },
+    {
+      "path": "README.md",
+      "size": 10475,
+      "sha256": "a0c8d7131b372cf7db59eb7327d53278afaf4cf2125de4c7ce2f8210156e68d0"
+    },
+    {
+      "path": "TRIAL-AR.md",
+      "size": 4593,
+      "sha256": "c70ca8e5e4d692650fdfa13d4d39771cf021c2e6c84274c54cdb7971a0ba2c32"
+    },
+    {
+      "path": "VERSION",
+      "size": 6,
+      "sha256": "3754366908ac60b46e7aab559e5d23fa7eea0ff51835fb9fd72ba76aab3bcafd"
+    },
+    {
+      "path": "app/__init__.py",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "app/ai_upload.py",
+      "size": 181436,
+      "sha256": "cde90687fdc76395112882a3d2b0e11b4f90208d961f59890fce6740b14b3c2e"
+    },
+    {
+      "path": "app/caption_profiles/channels.json",
+      "size": 154208,
+      "sha256": "4c04fd3ee9c2d0f422f92cf69d2d5f941736eac330656f9a3d9dfe79cf2afd23"
+    },
+    {
+      "path": "app/caption_profiles/families.json",
+      "size": 1368,
+      "sha256": "6242754750ac64bdfd341f4af67434b782b20e3c09290f406bc29b084ce28e2e"
+    },
+    {
+      "path": "app/caption_profiles/general_rules.json",
+      "size": 1833,
+      "sha256": "ab3ddf2b9a34dca81324c9d99d9b00be17db67d6ac40448c370ff5338a6852f1"
+    },
+    {
+      "path": "app/caption_rules.py",
+      "size": 37603,
+      "sha256": "1d9cd7b095482d2821c961d99f0de5591910cd75d2544305850348add08c6ce8"
+    },
+    {
+      "path": "app/core.py",
+      "size": 125315,
+      "sha256": "92d62d467d762d018f42bd0f434b2d684b72e14b87208a68ee1e0527ad7ba647"
+    },
+    {
+      "path": "app/reliability.py",
+      "size": 22198,
+      "sha256": "9f2564b4af167b7a1dd82a8d2bd8f893a54744180a65da72ee21be26949c12bf"
+    },
+    {
+      "path": "app/scheduler.py",
+      "size": 6959,
+      "sha256": "46c3967cf9ad5bddadeaf227a2c7ae153abd78762b52031a9e0d96485e4d8784"
+    },
+    {
+      "path": "app/sync.py",
+      "size": 49316,
+      "sha256": "1daf3c1512207b28dc7e344539f0b330aa616df050d952944954e2e3a24d7eb3"
+    },
+    {
+      "path": "app/telegram_reader.py",
+      "size": 32937,
+      "sha256": "3b68f8196419ee13f6304be0a1293bcc0bb8da34727b4df28aa38be4c93d7cf7"
+    },
+    {
+      "path": "app/tg_client.py",
+      "size": 2428,
+      "sha256": "683f90f264e5fb55344c4369696205912a2ae3e03ddcace6d5c02fa6ca8b5796"
+    },
+    {
+      "path": "app/ui.py",
+      "size": 108249,
+      "sha256": "95e0f7cbaf1f9bca4370fa7ef7f7ea01dffc05e14845a5b4e05e64efb1e63f25"
+    },
+    {
+      "path": "app/updater.py",
+      "size": 20504,
+      "sha256": "6d02b1d406b10209baf06471481abcae19d27fab2fae359f64a2f9a69ecf0211"
+    },
+    {
+      "path": "termux/README-AR.md",
+      "size": 1226,
+      "sha256": "65b4d9e86371625b0ef1a00ee4f298e15a902b5add498429e898ca5694d380ca"
+    },
+    {
+      "path": "termux/boot.sh",
+      "size": 889,
+      "sha256": "869ffaf63dab4e5b4a0d0830a6221d2fc4f4fd36aaffe27078f6056242ec3e3e"
+    },
+    {
+      "path": "termux/install.sh",
+      "size": 4499,
+      "sha256": "be0d489f47ae5b58209b9df5bb979bcf3bd006ce7a7936b708e16e5da6195245"
+    },
+    {
+      "path": "termux/job.sh",
+      "size": 210,
+      "sha256": "b67a36847367415ea94c72cf5b0dd1148cb4744a26b047fe779a9381bd69797c"
+    },
+    {
+      "path": "termux/open.sh",
+      "size": 1064,
+      "sha256": "62b95967e413069d19c5d4cfd521ee3558c2303c5f815116fd19a9dcd565d39f"
+    },
+    {
+      "path": "termux/run.sh",
+      "size": 681,
+      "sha256": "9ba816b0e012db53ee485a4567c56ddf6931252ba0975f8e91ae8c1096f4f212"
+    },
+    {
+      "path": "ابدأ-من-هنا.md",
+      "size": 1206,
+      "sha256": "95f17be0f62e2aa5d59eeaf2bfc06ddc88efc41760be0cb2af5a64f45ab8bd6f"
+    }
+  ],
+  "total_size": 802790,
+  "signature_alg": "ed25519",
+  "signature": "dcb8696bd2251fcd4981234de34e36b35e119614b751db56fbdc20844ecfe5916f9e7ecee04075464575a0bf61829e784355fed9203f4688905b483a42633d07"
 }
